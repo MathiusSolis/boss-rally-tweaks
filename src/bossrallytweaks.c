@@ -1,0 +1,809 @@
+/* BossRallyTweaks: fixes for Boss Rally (Boss Game Studios / SouthPeak Interactive, 1999, PC CD), Glide renderer.
+ *
+ * BRally.exe loads BRGlide.dll (the whole game) with LoadLibrary and calls its export RallyMain, so this ASI patches
+ * BRGlide.dll in memory once it is there (see Install). Addresses are RVAs of BRGlide.dll; details in docs/RESEARCH.md.
+ *
+ * - Vertical sync off: the game interpolates its 30 Hz logic itself, and vsync held it at 60.
+ * - Wide screen (Hor+): the game's picture is stretched over the screen by dgVoodoo; the 3D projection is widened by
+ *   the same factor (and its vertical view kept), the culling frustum with it, and the 2D (HUD, menus) is squeezed back
+ *   to its 4:3 shape in the middle of the screen. The wider view shows more of the track than the game has room for,
+ *   so the list of visible cells and the matrix pool are moved into bigger ones of ours.
+ */
+#include <windows.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VERSION "0.1.1"
+#define SECTION "BossRallyTweaks"
+
+/* BRGlide.dll, RVAs */
+#define RVA_SWAP_PUSH     0x1DD62u    /* push 1; call grBufferSwap */
+#define RVA_PERSPECTIVE   0x29FE0u    /* guPerspective(mtx, perspNorm, fovy, aspect, near, far, scale) */
+#define CALL_PERSPECTIVE  0x2D5F1u
+#define RVA_VEC_SCALE     0x34360u    /* (dst, vector, scale): the culling frustum's half width and height */
+#define CALL_CULL_RIGHT   0x2D3D9u
+#define CALL_CULL_UP      0x2D3F1u
+#define RVA_VIEWPORT      0x2C0F3u    /* (x, y, width, height, scissor); a negative width mirrors */
+#define RVA_FILL_RECT     0x1E380u
+#define RVA_DRAW_CLIPPED  0x1EE70u    /* (vertex, vertex, vertex): clips and draws one triangle */
+#define RVA_PARTICLES     0x11300u    /* world sprites as texture rectangles */
+#define CALL_PARTICLE_W   0x1147Bu    /* its ftol of the sprite's half width */
+#define RVA_FTOL          0x74560u
+#define RVA_SCREEN_W      0xA7514u    /* the Glide resolution in use */
+#define RVA_SCREEN_H      0xA7518u
+#define RVA_SCISSOR_X0    0x5D17BCu   /* the display list's scissor, as drawn */
+#define RVA_SCISSOR_X1    0x5D17B8u
+#define RVA_RECT_W        0xA9A54u    /* w of texture rectangles (GBI command 0xDE); 1 for the HUD */
+#define RVA_DLIST         0x6E7710u   /* next free display list command */
+
+static const unsigned int g_viewport_calls[] = {0x12137, 0x1264E, 0x129FA, 0x130E2};
+static const unsigned int g_fill_calls[] = {0x1E371, 0x1E75A};
+static const unsigned int g_texrect_calls[] = {0x21962, 0x2197C, 0x2199E, 0x219B8};
+static const unsigned int g_particle_calls[] = {0x11854, 0x11887, 0x118C0, 0x118DC, 0x11C3E};
+#define RVA_MATRIX        0x62500u    /* returns room for one matrix of this frame: 256, then all share one */
+#define RVA_MATRIX_COUNT  0xB24FA0u
+#define RVA_FRAME         0x6ED67Cu   /* 0 or 1: which of the two frame buffers is being built */
+#define RVA_VERTICES      0x5CE318u   /* the interpreter's vertices: 64 of 0x68 bytes, a GrVertex first */
+#define VERTEX_STRIDE     0x68
+#define VERTEX_W          0x58        /* clip space w */
+#define OOW_NO_DEPTH      0x37800080u /* the oow (1/65535) it gives geometry drawn without the depth buffer */
+#define CELLS             4096        /* visible cells of the 64x64 track grid (the game has room for 192) */
+#define MATRICES          4096
+/* The operands in the game's code that address its list of visible cells: {RVA of the operand, what it points to}.
+ * The list is one of (x, y, distance) entries at 0x35F7E8, 192 of them. */
+static const struct { unsigned int at, to; } g_cell_refs[] = {
+    {0xE354, 0x35F7E9}, {0xE359, 0x35FAE9}, {0xE387, 0x35F7E8}, {0xE38F, 0x35F7E9},
+    {0xE3CB, 0x35F7E9}, {0xE407, 0x35F7E8}, {0xE492, 0x35F7E8}, {0xE4A9, 0x35F7EA},
+};
+#define CELLS_AT          0x35F7E8u
+#define CELLS_END         0x35FAE9u
+
+#define COUNT(a) (sizeof(a) / sizeof(a)[0])
+
+static char g_ini[MAX_PATH], g_logpath[MAX_PATH];
+static unsigned char *g_base;           /* BRGlide.dll */
+static float g_shape = 4.0f / 3.0f;     /* width / height of the picture on the screen */
+static float g_fov;                     /* INI FieldOfView in degrees; 0 = auto */
+static int g_vsync, g_hud_43 = 1;
+static int g_narrow;                    /* the current viewport is a small one (rear view mirror), kept 4:3 */
+static int g_2d;                        /* drawing a 2D rectangle */
+float g_particle_scale = 1.0f;          /* used from assembly */
+unsigned int g_ftol_addr;               /* used from assembly */
+
+static void Log(const char *fmt, ...)
+{
+    FILE *f = fopen(g_logpath, "a");
+    va_list ap;
+    if (!f) return;
+    va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+/* Screen shape (from buggy-tweaks) */
+/* The value of "key" in [section] of an INI text, without surrounding spaces and quotes, in lower case; 0 if the key
+ * is not there. Lines starting with ';' are comments. */
+static int ConfValue(const char *text, const char *section, const char *key, char *out, int size)
+{
+    size_t slen = strlen(section), klen = strlen(key);
+    int inside = 0;
+    while (*text) {
+        const char *end = strchr(text, '\n'), *stop, *p = text;
+        if (!end) end = text + strlen(text);
+        for (stop = end; stop > text && (stop[-1] == '\r' || stop[-1] == ' ' || stop[-1] == '\t'); stop--)
+            ;
+        while (p < stop && (*p == ' ' || *p == '\t'))
+            p++;
+        if (p < stop && *p == '[')
+            inside = (size_t)(stop - p) >= slen + 2 && !_strnicmp(p + 1, section, slen) && p[slen + 1] == ']';
+        else if (inside && (size_t)(stop - p) > klen && !_strnicmp(p, key, klen)) {
+            p += klen;
+            while (p < stop && (*p == ' ' || *p == '\t'))
+                p++;
+            if (p < stop && *p == '=') {
+                int n = 0;
+                for (p++; p < stop && (*p == ' ' || *p == '\t' || *p == '"'); p++)
+                    ;
+                while (stop > p && stop[-1] == '"')
+                    stop--;
+                for (; p < stop && n < size - 1; p++)
+                    out[n++] = (char)tolower((unsigned char)*p);
+                out[n] = 0;
+                return 1;
+            }
+        }
+        text = *end ? end + 1 : end;
+    }
+    return 0;
+}
+
+/* The fixed size of a [Glide] Resolution value ("1920x1080", "1920x1080@60", "h:1920, v:1080, refrate:60"). */
+static int ConfSize(const char *value, int *w, int *h)
+{
+    const char *ph = strstr(value, "h:"), *pv = strstr(value, "v:");
+    char *end;
+    if (ph && pv) {
+        *w = (int)strtol(ph + 2, NULL, 10);
+        *h = (int)strtol(pv + 2, NULL, 10);
+    } else {
+        *w = (int)strtol(value, &end, 10);
+        if (end == value || *end != 'x')
+            return 0;
+        *h = (int)strtol(end + 1, NULL, 10);
+    }
+    return *w > 0 && *h > 0;
+}
+
+/* Width / height of the picture dgVoodoo presents with these settings on a desktop of shape "desktop"; "why" gets
+ * the setting that decided it. */
+static double ConfShape(const char *conf, double desktop, char *why, int size)
+{
+    char mode[64] = "unspecified", res[128] = "unforced", full[16] = "true", window[128] = "";
+    int w, h;
+    ConfValue(conf, "General", "ScalingMode", mode, sizeof mode);
+    ConfValue(conf, "General", "FullScreenMode", full, sizeof full);
+    ConfValue(conf, "GeneralExt", "WindowedAttributes", window, sizeof window);
+    ConfValue(conf, "Glide", "Resolution", res, sizeof res);
+    /* The scaling applies to a full screen (or a window of the screen's size). */
+    if (strcmp(full, "false") || strstr(window, "fullscreensize")) {
+        if (!strcmp(mode, "stretched")) {
+            snprintf(why, size, "ScalingMode stretched: the desktop's shape");
+            return desktop;
+        }
+        if (!strncmp(mode, "stretched_4_3", 13)) {
+            snprintf(why, size, "ScalingMode %s: 4:3", mode);
+            return 4.0 / 3.0;
+        }
+    }
+    if (ConfSize(res, &w, &h)) {
+        snprintf(why, size, "Resolution %dx%d", w, h);
+        return (double)w / h;
+    }
+    /* "max..." and "desktop..." take the screen's size, unless scaled by whole factors of the game's size (isf). */
+    if ((!strncmp(res, "max", 3) || !strncmp(res, "desktop", 7)) && !strstr(res, "isf")) {
+        snprintf(why, size, "Resolution %s: the desktop's shape", res);
+        return desktop;
+    }
+    snprintf(why, size, "Resolution %s: the game's own 4:3", res);
+    return 4.0 / 3.0;
+}
+
+/* INI Aspect: "w:h" or a number. 1 and the shape, or 0 if it is neither (or out of 1 to 8). */
+static int AspectValue(const char *value, double *shape)
+{
+    char *end;
+    double w = strtod(value, &end), h = 1.0;
+    if (end == value)
+        return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end == ':') {
+        const char *second = end + 1;
+        h = strtod(second, &end);
+        if (end == second)
+            return 0;
+        while (*end == ' ' || *end == '\t') end++;
+    }
+    if (*end && *end != ';')
+        return 0;
+    if (!(h > 0.0) || !(w / h >= 1.0 && w / h <= 8.0))
+        return 0;
+    *shape = w / h;
+    return 1;
+}
+
+/* The shape of the presented picture (width / height): INI Aspect, or what dgVoodoo.conf next to the INI says. */
+static float ScreenShape(void)
+{
+    static char conf[65536];
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    double desktop = w > 0 && h > 0 ? (double)w / h : 4.0 / 3.0, shape = desktop;
+    char aspect[32], why[192], path[MAX_PATH], *s;
+    FILE *f = NULL;
+    GetPrivateProfileStringA(SECTION, "Aspect", "auto", aspect, sizeof aspect, g_ini);
+    if (AspectValue(aspect, &shape)) {
+        snprintf(why, sizeof why, "INI Aspect = %s", aspect);
+    } else {
+        if (aspect[0] && _strnicmp(aspect, "auto", 4))
+            Log("Aspect = %s not understood (auto, w:h or a number from 1 to 8): auto used", aspect);
+        strcpy(path, g_ini);
+        s = strrchr(path, '\\');
+        if (s && (size_t)(s - path) + sizeof "\\dgVoodoo.conf" <= sizeof path) {
+            strcpy(s + 1, "dgVoodoo.conf");
+            f = fopen(path, "rb");
+        }
+        if (!f) {
+            snprintf(why, sizeof why, "no dgVoodoo.conf: the desktop's shape");
+        } else {
+            char setting[160];
+            conf[fread(conf, 1, sizeof conf - 1, f)] = 0;
+            fclose(f);
+            shape = ConfShape(conf, desktop, setting, sizeof setting);
+            snprintf(why, sizeof why, "dgVoodoo.conf, %s", setting);
+        }
+    }
+    Log("Picture shape %.3f (desktop %dx%d): %s", shape, w, h, why);
+    return (float)shape;
+}
+
+/* The game's picture, W x H, and how much dgVoodoo stretches it sideways to fill the screen. */
+static int ScreenW(void) { return *(volatile int *)(g_base + RVA_SCREEN_W); }
+static int ScreenH(void) { return *(volatile int *)(g_base + RVA_SCREEN_H); }
+
+static float Stretch(void)
+{
+    int w = ScreenW(), h = ScreenH();
+    return w > 0 && h > 0 ? g_shape * (float)h / (float)w : 1.0f;
+}
+
+/* How much the 2D is squeezed to keep its shape (1: left as it is). */
+static float Squeeze(void)
+{
+    float k = Stretch();
+    return g_hud_43 && k > 1.001f ? 1.0f / k : 1.0f;
+}
+
+/* ---- the 3D: projection, culling, viewports, particles ---- */
+
+typedef void (__cdecl *PerspectiveFn)(void *, void *, float, float, float, float, float);
+typedef void (__cdecl *VecScaleFn)(void *, const void *, float);
+typedef void (__cdecl *ViewportFn)(int, int, int, int, int);
+
+/* The zoom of INI FieldOfView: the tangent of its half angle over that of the screen's own view (the game's cameras
+ * see 30 degrees up and down). The rear view mirror keeps the game's. */
+static float Zoom(void)
+{
+    float own = tanf(15.0f * 3.14159265f / 180.0f) * g_shape;
+    return g_fov > 0.0f && !g_narrow ? tanf(g_fov * 3.14159265f / 360.0f) / own : 1.0f;
+}
+
+/* The game gives guPerspective a vertical angle that shrinks as its resolution gets wider (Vert-), and the viewport's
+ * own width / height as aspect. Keep the angle of 4:3 and give the aspect the picture has on the screen. */
+static void __cdecl Perspective(void *mtx, void *norm, float fovy, float aspect, float zn, float zf, float scale)
+{
+    static int told;
+    int w = ScreenW(), h = ScreenH();
+    if (w > 0 && h > 0) {
+        float half;
+        fovy *= (float)w * 3.0f / ((float)h * 4.0f);
+        half = tanf(fovy * 3.14159265f / 360.0f) * Zoom();
+        fovy = atanf(half) * 360.0f / 3.14159265f;
+        if (!g_narrow)
+            aspect *= Stretch();
+        if (!told && !g_narrow) {
+            told = 1;
+            Log("3D: game resolution %dx%d, vertical view %.1f degrees, horizontal %.1f", w, h, fovy,
+                atanf(tanf(fovy * 3.14159265f / 360.0f) * aspect) * 360.0f / 3.14159265f);
+        }
+    }
+    ((PerspectiveFn)(g_base + RVA_PERSPECTIVE))(mtx, norm, fovy, aspect, zn, zf, scale);
+}
+
+/* The track is culled with a grid mask made from the corners of a frustum: widen it as the view. */
+static void __cdecl CullRight(void *dst, const void *v, float scale)
+{
+    float f = Zoom() * (g_narrow ? 1.0f : g_shape * 0.75f);
+    ((VecScaleFn)(g_base + RVA_VEC_SCALE))(dst, v, f > 1.0f ? scale * f : scale);
+}
+
+static void __cdecl CullUp(void *dst, const void *v, float scale)
+{
+    float f = Zoom();
+    ((VecScaleFn)(g_base + RVA_VEC_SCALE))(dst, v, f > 1.0f ? scale * f : scale);
+}
+
+/* Small viewports (the rear view mirror) are HUD: squeezed to their 4:3 shape like the frame drawn around them. */
+static void __cdecl Viewport(int x, int y, int w, int h, int scissor)
+{
+    int screen = ScreenW(), width = w < 0 ? -w : w;
+    float s = Squeeze();
+    g_narrow = s < 1.0f && width < screen * 3 / 4;
+    if (g_narrow) {
+        float left = screen * 0.5f + ((float)x - screen * 0.5f) * s;
+        x = (int)lroundf(left);
+        width = (int)lroundf(width * s);
+        w = w < 0 ? -width : width;
+    }
+    ((ViewportFn)(g_base + RVA_VIEWPORT))(x, y, w, h, scissor);
+}
+
+/* Particles (dust, smoke, snow) are placed with the projection matrix, so they are where they should be; only their
+ * width has to make up for the stretch. The ftol of the half width is multiplied first. */
+__asm__(".text\n"
+        ".globl _ParticleWidth\n"
+        "_ParticleWidth:\n"
+        "    fmuls _g_particle_scale\n"
+        "    jmp *_g_ftol_addr\n");
+void ParticleWidth(void);
+
+/* Each particle leaves its depth as the w of texture rectangles: put the HUD's 1 back, so that what follows is told
+ * apart from them. */
+static void __cdecl Particles(int a, int b, int c, int d, int e)
+{
+    unsigned int *volatile *list = (unsigned int *volatile *)(g_base + RVA_DLIST);
+    unsigned int *before, *cmd;
+    float s = 1.0f / Stretch();
+    g_particle_scale = s < 1.0f ? s : 1.0f;
+    before = *list;
+    ((void (__cdecl *)(int, int, int, int, int))(g_base + RVA_PARTICLES))(a, b, c, d, e);
+    cmd = *list;
+    if (cmd != before) {
+        cmd[0] = 0xDE000000u;
+        cmd[1] = 0x3F800000u;
+        *list = cmd + 2;
+    }
+}
+
+/* ---- room for the wider view ---- */
+
+static unsigned char g_cells[(CELLS + 1) * 4];
+static unsigned char g_matrices[2][MATRICES][64];
+static int g_peak_matrices;
+
+/* In place of the game's allocator: past its 256 matrices, every further object got the same one, and was drawn with
+ * the last object's matrix (huge polygons across the screen). */
+static void *__cdecl Matrix(void)
+{
+    volatile int *count = (volatile int *)(g_base + RVA_MATRIX_COUNT);
+    int n = (*count)++;
+    if (n >= g_peak_matrices)
+        g_peak_matrices = n + 1;
+    if (n >= MATRICES)
+        n = MATRICES - 1;
+    return g_matrices[*(volatile int *)(g_base + RVA_FRAME) & 1][n];
+}
+
+/* Once per frame: log when a frame first needed more than the game had room for, and each new high. */
+static void Peaks(void)
+{
+    static int told_cells = 192, told_matrices = 256;
+    int n = 0;
+    while (n < CELLS && (g_cells[n * 4] != 0xFF || g_cells[n * 4 + 1] != 0xFF))
+        n++;
+    if (n < CELLS && n > told_cells) {
+        told_cells = n + 31;
+        Log("A frame saw %d track cells (the game has room for 192)", n);
+    }
+    if (g_peak_matrices > told_matrices) {
+        told_matrices = g_peak_matrices + 63;
+        Log("A frame used %d matrices (the game has room for 256)", g_peak_matrices);
+    }
+}
+
+/* ---- the 2D: Glide calls of BRGlide.dll ---- */
+
+#define VERTEX_SIZE 60                  /* GrVertex: x, y, z, r, g, b, ooz, a, oow, two TMUs */
+typedef struct { float x, y, z, r, g, b, ooz, a, oow, tmu[6]; } Vertex;
+_Static_assert(sizeof(Vertex) == VERTEX_SIZE, "GrVertex");
+
+typedef void (WINAPI *TriangleFn)(const Vertex *, const Vertex *, const Vertex *);
+typedef void (WINAPI *PolygonFn)(int, const Vertex *);
+typedef void (WINAPI *ClipFn)(int, int, int, int);
+typedef void (WINAPI *ClearFn)(unsigned int, unsigned int, unsigned int);
+typedef void (WINAPI *SwapFn)(int);
+static TriangleFn g_triangle;
+static PolygonFn g_polygon;
+static ClipFn g_clip;
+static ClearFn g_clear;
+static SwapFn g_swap;
+static int g_cx0, g_cy0, g_cx1, g_cy1;     /* the clip window the game asked for */
+
+static void WINAPI ClipWindow(int x0, int y0, int x1, int y1)
+{
+    g_cx0 = x0; g_cy0 = y0; g_cx1 = x1; g_cy1 = y1;
+    g_clip(x0, y0, x1, y1);
+}
+
+/* 2D spanning the whole picture (clears, fades, sky colour) stays; the rest goes to the middle 4:3. */
+static int Narrowed(float x0, float x1, float s)
+{
+    float w = (float)ScreenW();
+    if (x0 < (float)g_cx0) x0 = (float)g_cx0;
+    if (x1 > (float)g_cx1) x1 = (float)g_cx1;
+    return s < 1.0f && !(x0 <= w * 0.03f && x1 >= w * 0.97f);
+}
+
+static float Moved(float x, float s)
+{
+    float c = (float)ScreenW() * 0.5f;
+    return c + (x - c) * s;
+}
+
+static void ClipSqueezed(float s)
+{
+    g_clip((int)floorf(Moved((float)g_cx0, s)), g_cy0, (int)ceilf(Moved((float)g_cx1, s)), g_cy1);
+}
+
+static void ClipBack(void)
+{
+    g_clip(g_cx0, g_cy0, g_cx1, g_cy1);
+}
+
+/* 2D: a texture or fill rectangle, or geometry with an orthographic projection (w = 1 in every vertex). Geometry
+ * drawn without the depth buffer (the speedometer needle, but also the sky) is given a fixed oow instead of 1/w: its w
+ * is read from the interpreter's vertex. */
+static int Flat(const Vertex *v)
+{
+    const unsigned char *p = (const unsigned char *)v, *list = g_base + RVA_VERTICES;
+    unsigned int oow;
+    if (g_2d || fabsf(v->oow - 1.0f) < 1e-5f)
+        return 1;
+    memcpy(&oow, &v->oow, 4);
+    return oow == OOW_NO_DEPTH && p >= list && p < list + 64 * VERTEX_STRIDE &&
+           *(const float *)(p + VERTEX_W) == 1.0f;
+}
+
+/* Copies of the vertices squeezed to the middle, or 0 if they are to be drawn as they are. */
+static int Squeezed(const Vertex *const *in, Vertex *out, int n)
+{
+    float s = Squeeze(), lo, hi;
+    int i;
+    if (s >= 1.0f)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (!Flat(in[i]))
+            return 0;
+    lo = hi = in[0]->x;
+    for (i = 1; i < n; i++) {
+        if (in[i]->x < lo) lo = in[i]->x;
+        if (in[i]->x > hi) hi = in[i]->x;
+    }
+    if (!Narrowed(lo, hi, s))
+        return 0;
+    for (i = 0; i < n; i++) {
+        memcpy(&out[i], in[i], VERTEX_SIZE);
+        out[i].x = Moved(out[i].x, s);
+    }
+    ClipSqueezed(s);
+    return 1;
+}
+
+static void WINAPI Triangle(const Vertex *a, const Vertex *b, const Vertex *c)
+{
+    const Vertex *in[3] = {a, b, c};
+    Vertex out[3];
+    if (!Squeezed(in, out, 3)) {
+        g_triangle(a, b, c);
+        return;
+    }
+    g_triangle(&out[0], &out[1], &out[2]);
+    ClipBack();
+}
+
+#define POLYGON_MAX 32
+static void WINAPI Polygon_(int n, const Vertex *v)
+{
+    const Vertex *in[POLYGON_MAX];
+    Vertex out[POLYGON_MAX];
+    int i;
+    if (n >= 3 && n <= POLYGON_MAX) {
+        for (i = 0; i < n; i++)
+            in[i] = &v[i];
+        if (Squeezed(in, out, n)) {
+            g_polygon(n, out);
+            ClipBack();
+            return;
+        }
+    }
+    g_polygon(n, v);
+}
+
+/* Some fill rectangles are a clear of the clip window. */
+static void WINAPI Clear(unsigned int color, unsigned int alpha, unsigned int depth)
+{
+    float s = Squeeze();
+    if (g_2d && Narrowed((float)g_cx0, (float)g_cx1, s)) {
+        ClipSqueezed(s);
+        g_clear(color, alpha, depth);
+        ClipBack();
+        return;
+    }
+    g_clear(color, alpha, depth);
+}
+
+/* Black out the sides for the next frame: screens that only draw their 4:3 would keep old pictures there. */
+static void WINAPI Swap(int interval)
+{
+    static int told_w, told_h;
+    float s = Squeeze();
+    int w = ScreenW(), h = ScreenH();
+    g_swap(interval);
+    Peaks();
+    if (w != told_w || h != told_h) {
+        told_w = w;
+        told_h = h;
+        Log("Game resolution %dx%d: stretch %.3f", w, h, Stretch());
+    }
+    if (s < 1.0f) {
+        g_clip(0, 0, (int)floorf(Moved(0.0f, s)), h);
+        g_clear(0, 0, 0xFFFF);
+        g_clip((int)ceilf(Moved((float)w, s)), 0, w, h);
+        g_clear(0, 0, 0xFFFF);
+        ClipBack();
+    }
+}
+
+/* A rectangle wider than the scissor on both sides fills the viewport (the sky colour in the rear view mirror): the
+ * scissor is in its place already. */
+static void __cdecl FillRect_(int x0, int y0, int x1, int y1)
+{
+    g_2d = !(x0 < *(volatile int *)(g_base + RVA_SCISSOR_X0) && x1 > *(volatile int *)(g_base + RVA_SCISSOR_X1));
+    ((void (__cdecl *)(int, int, int, int))(g_base + RVA_FILL_RECT))(x0, y0, x1, y1);
+    g_2d = 0;
+}
+
+/* Texture rectangles with w = 1 are HUD and menus; others are particles, already in place. */
+static void __cdecl TexRectTriangle(void *a, void *b, void *c)
+{
+    g_2d = *(volatile float *)(g_base + RVA_RECT_W) == 1.0f;
+    ((void (__cdecl *)(void *, void *, void *))(g_base + RVA_DRAW_CLIPPED))(a, b, c);
+    g_2d = 0;
+}
+
+/* ---- patching ---- */
+
+static int Write(void *at, const void *bytes, int n)
+{
+    DWORD old;
+    if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old))
+        return 0;
+    memcpy(at, bytes, n);
+    VirtualProtect(at, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+    return 1;
+}
+
+static int Calls(unsigned int site, unsigned int target)
+{
+    const unsigned char *p = g_base + site;
+    return p[0] == 0xE8 && site + 5 + *(const int *)(p + 1) == target;
+}
+
+static int AllCall(const unsigned int *sites, int n, unsigned int target)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (!Calls(sites[i], target)) {
+            Log("RVA %05X is not the expected call", sites[i]);
+            return 0;
+        }
+    return 1;
+}
+
+static void Hook(const unsigned int *sites, int n, const void *to)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        unsigned char *p = g_base + sites[i];
+        int rel = (int)((const unsigned char *)to - (p + 5));
+        if (!Write(p + 1, &rel, 4))
+            Log("RVA %05X could not be written", sites[i]);
+    }
+}
+
+/* The IAT entry of "module" for the import "name" of "dll", or NULL. */
+static void **Import(unsigned char *module, const char *dll, const char *name)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)module;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(module + dos->e_lfanew);
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    IMAGE_IMPORT_DESCRIPTOR *d;
+    if (!rva)
+        return NULL;
+    for (d = (IMAGE_IMPORT_DESCRIPTOR *)(module + rva); d->Name; d++) {
+        IMAGE_THUNK_DATA *names, *slots;
+        if (_stricmp((const char *)(module + d->Name), dll) || !d->OriginalFirstThunk)
+            continue;
+        names = (IMAGE_THUNK_DATA *)(module + d->OriginalFirstThunk);
+        slots = (IMAGE_THUNK_DATA *)(module + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+                continue;
+            if (!strcmp((const char *)((IMAGE_IMPORT_BY_NAME *)(module + names->u1.AddressOfData))->Name, name))
+                return (void **)&slots->u1.Function;
+        }
+    }
+    return NULL;
+}
+
+static void PatchVSync(void)
+{
+    unsigned char *at = g_base + RVA_SWAP_PUSH;
+    unsigned char value = g_vsync ? 1 : 0;
+    /* push 0 or push 1 (a file already patched by hand), then call */
+    if (at[0] != 0x6A || at[1] > 1 || at[2] != 0xE8) {
+        Log("VSync: bytes not as expected, left as it is");
+        return;
+    }
+    if (Write(at + 1, &value, 1))
+        Log("VSync %s", g_vsync ? "on" : "off");
+}
+
+/* The bigger cell list and matrix pool. 1, or 0 if the code is not as expected (nothing changed). */
+static int PatchRoom(void)
+{
+    unsigned char *matrix = g_base + RVA_MATRIX;
+    unsigned char jump[5] = {0xE9};
+    unsigned int i, value;
+    int rel = (int)((unsigned char *)Matrix - (matrix + 5));
+    /* mov ecx, [count]; cmp ecx, 0x100 */
+    value = (unsigned int)(UINT_PTR)(g_base + RVA_MATRIX_COUNT);
+    if (matrix[0] != 0x8B || matrix[1] != 0x0D || memcmp(matrix + 2, &value, 4) ||
+        memcmp(matrix + 6, "\x81\xF9\x00\x01\x00\x00", 6))
+        return 0;
+    for (i = 0; i < COUNT(g_cell_refs); i++) {
+        value = (unsigned int)(UINT_PTR)(g_base + g_cell_refs[i].to);
+        if (memcmp(g_base + g_cell_refs[i].at, &value, 4))
+            return 0;
+    }
+    memset(g_cells, 0xFF, sizeof g_cells);
+    for (i = 0; i < COUNT(g_cell_refs); i++) {
+        unsigned int to = g_cell_refs[i].to;
+        value = (unsigned int)(UINT_PTR)g_cells +
+                (to == CELLS_END ? CELLS * 4 + 1 : to - CELLS_AT);
+        if (!Write(g_base + g_cell_refs[i].at, &value, 4))
+            return 0;
+    }
+    memcpy(jump + 1, &rel, 4);
+    return Write(matrix, jump, 5);
+}
+
+static void PatchWide(void)
+{
+    static const unsigned int persp[] = {CALL_PERSPECTIVE}, right[] = {CALL_CULL_RIGHT}, up[] = {CALL_CULL_UP},
+                              width[] = {CALL_PARTICLE_W};
+    static const struct { const char *name; void *hook; } glide[] = {
+        {"_grDrawTriangle@12", (void *)Triangle}, {"_grDrawPolygonVertexList@8", (void *)Polygon_},
+        {"_grClipWindow@16", (void *)ClipWindow}, {"_grBufferClear@12", (void *)Clear},
+        {"_grBufferSwap@4", (void *)Swap},
+    };
+    void **slot[COUNT(glide)];
+    void *real[COUNT(glide)];
+    unsigned int i;
+    if (!AllCall(persp, 1, RVA_PERSPECTIVE) || !AllCall(right, 1, RVA_VEC_SCALE) || !AllCall(up, 1, RVA_VEC_SCALE) ||
+        !AllCall(g_viewport_calls, COUNT(g_viewport_calls), RVA_VIEWPORT) ||
+        !AllCall(g_fill_calls, COUNT(g_fill_calls), RVA_FILL_RECT) ||
+        !AllCall(g_texrect_calls, COUNT(g_texrect_calls), RVA_DRAW_CLIPPED) ||
+        !AllCall(g_particle_calls, COUNT(g_particle_calls), RVA_PARTICLES) ||
+        !AllCall(width, 1, RVA_FTOL)) {
+        Log("Wide screen: code not as expected (another version of BRGlide.dll?), left as it is");
+        return;
+    }
+    for (i = 0; i < COUNT(glide); i++) {
+        slot[i] = Import(g_base, "glide2x.dll", glide[i].name);
+        if (!slot[i] || !*slot[i]) {
+            Log("Wide screen: import %s not found, left as it is", glide[i].name);
+            return;
+        }
+        real[i] = *slot[i];
+    }
+    if (!PatchRoom()) {
+        Log("Wide screen: cell list or matrix pool not as expected, left as it is");
+        return;
+    }
+    g_triangle = (TriangleFn)real[0];
+    g_polygon = (PolygonFn)real[1];
+    g_clip = (ClipFn)real[2];
+    g_clear = (ClearFn)real[3];
+    g_swap = (SwapFn)real[4];
+    g_cx1 = 4096;
+    g_cy1 = 4096;
+    g_ftol_addr = (unsigned int)(UINT_PTR)(g_base + RVA_FTOL);
+    for (i = 0; i < COUNT(glide); i++) {
+        DWORD old;
+        if (VirtualProtect(slot[i], sizeof *slot[i], PAGE_READWRITE, &old)) {
+            *slot[i] = glide[i].hook;
+            VirtualProtect(slot[i], sizeof *slot[i], old, &old);
+        }
+    }
+    Hook(persp, 1, (const void *)Perspective);
+    Hook(right, 1, (const void *)CullRight);
+    Hook(up, 1, (const void *)CullUp);
+    Hook(g_viewport_calls, COUNT(g_viewport_calls), (const void *)Viewport);
+    Hook(g_fill_calls, COUNT(g_fill_calls), (const void *)FillRect_);
+    Hook(g_texrect_calls, COUNT(g_texrect_calls), (const void *)TexRectTriangle);
+    Hook(g_particle_calls, COUNT(g_particle_calls), (const void *)Particles);
+    Hook(width, 1, (const void *)ParticleWidth);
+    Log("Wide screen: Hor+ 3D, HUD and menus %s", g_hud_43 ? "4:3" : "stretched");
+    Log("Room for %d track cells and %d matrices per frame", CELLS, MATRICES);
+}
+
+static void Patch(const char *when)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    g_base = (unsigned char *)GetModuleHandleA("BRGlide.dll");
+    Log("BRGlide.dll at %p (%s)", g_base, when);
+    PatchVSync();
+    PatchWide();
+}
+
+/* ---- waiting for BRGlide.dll ---- */
+
+typedef FARPROC (WINAPI *GetProcFn)(HMODULE, LPCSTR);
+static GetProcFn g_getproc;
+
+static FARPROC WINAPI GetProc(HMODULE module, LPCSTR name)
+{
+    if (!IS_INTRESOURCE(name) && !strcmp(name, "RallyMain")) {
+        if (module == GetModuleHandleA("BRGlide.dll"))
+            Patch("RallyMain asked for");
+        else
+            Log("Not the Glide renderer: nothing to patch (set Driver=Glide in BossRally.ini)");
+    }
+    return g_getproc(module, name);
+}
+
+/* BRGlide.dll is loaded and Windows has finished filling in its imports. */
+static int Loaded(void)
+{
+    unsigned char *dll = (unsigned char *)GetModuleHandleA("BRGlide.dll");
+    HMODULE glide = GetModuleHandleA("glide2x.dll");
+    void **slot;
+    if (!dll || !glide)
+        return 0;
+    slot = Import(dll, "glide2x.dll", "_grBufferSwap@4");
+    return slot && *slot == (void *)GetProcAddress(glide, "_grBufferSwap@4");
+}
+
+static void Install(void)
+{
+    void **slot;
+    DWORD old;
+    if (Loaded()) {
+        Patch("already loaded");
+        return;
+    }
+    slot = Import((unsigned char *)GetModuleHandleA(NULL), "KERNEL32.dll", "GetProcAddress");
+    if (!slot || !VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) {
+        Log("The game's GetProcAddress import was not found: nothing patched");
+        return;
+    }
+    g_getproc = (GetProcFn)*slot;
+    *slot = (void *)GetProc;
+    VirtualProtect(slot, sizeof *slot, old, &old);
+    Log("Waiting for BRGlide.dll");
+}
+
+static int Wanted(const char *key, const char *fallback, const char *word)
+{
+    char value[32];
+    GetPrivateProfileStringA(SECTION, key, fallback, value, sizeof value, g_ini);
+    return !_strnicmp(value, word, strlen(word));
+}
+
+static void ReadIni(void)
+{
+    char value[32];
+    double degrees;
+    g_vsync = Wanted("VSync", "off", "on");
+    g_hud_43 = !Wanted("Hud", "4:3", "stretch");
+    GetPrivateProfileStringA(SECTION, "FieldOfView", "auto", value, sizeof value, g_ini);
+    degrees = strtod(value, NULL);
+    if (degrees > 0.0) {
+        g_fov = (float)(degrees < 30.0 ? 30.0 : degrees > 150.0 ? 150.0 : degrees);
+        Log("Field of view: %.0f degrees across", g_fov);
+    }
+    g_shape = ScreenShape();
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+{
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        char *s;
+        DisableThreadLibraryCalls(inst);
+        GetModuleFileNameA(inst, g_ini, sizeof g_ini - 4);
+        s = strrchr(g_ini, '.'); if (s) strcpy(s, ".ini");
+        strcpy(g_logpath, g_ini); s = strrchr(g_logpath, '.'); if (s) strcpy(s, ".log");
+        DeleteFileA(g_logpath);
+        Log("BossRallyTweaks %s", VERSION);
+        ReadIni();
+        Install();
+    }
+    return TRUE;
+}
