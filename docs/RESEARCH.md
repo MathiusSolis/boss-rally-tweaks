@@ -40,7 +40,7 @@ asks Glide for. Tested live (2026-12-30): with vertical sync off and dgVoodoo's 
   DE23, DE43, DE63, DE83, DEA3, DEC3, DEE3, DF03, DF20, DF3D, DF5A and DF77 (smaller resolutions not listed).
 - Built-in `%6.2f FPS` counter (0x10011EA0): flag 0x10B73538, toggled with the F key in a race (0x10070B9E).
 
-## Frame pacing by the mod (0.4.0, not tested in the game yet)
+## Frame pacing by the mod (since 0.4.0)
 
 INI `FrameRate`: `native` or 60 to 360 (list), applied live. dgVoodoo's `FPSLimit` must be 0.
 
@@ -177,8 +177,7 @@ The terrain is a ribbon along the road. Offline render of `tracks/*.trk` (header
 at 0x64, objects of 0x54 bytes at the address in 0x60, file offset = address - 0x80025C00; display lists are F3DEX) from
 the race track's start straight, with every object drawn, no culling and no hide test: the sky still shows between
 the near ground (up to about 300 units) and a hill with a road 500 to 600 units away, left of the arch. There is no
-geometry there. At 400 units the hill itself is not drawn, so the game never showed the hole. No setting can draw it;
-it would take geometry of the mod's own (e.g. skirts from the ribbon's outer edges down to the ground).
+geometry there. At 400 units the hill itself is not drawn, so the game never showed the hole. No setting can draw it.
 
 The sky (0x10015630) is drawn first, without depth. No other background or horizon layer was found.
 
@@ -308,7 +307,7 @@ before the main loop (so EAR is never loaded and every music call is in `BRGlide
 - `MusicFiles` switches live (INI polled once a second from the buffer swap, with the other live keys): the drive being left is stopped, the game
   is given the other's device id and a MM_MCINOTIFY, so it plays its current track on it. `off` uses the disc through
   MCI, the game's own `PlayMusic=1` (volume only on/off), not EAR.
-- Without all twelve files nothing is patched.
+- Without all twelve files the disc is used (0.6.0).
 
 ### Silence after leaving a race (0.3.2, 0.3.3)
 
@@ -328,4 +327,22 @@ The music played in the game, but not after leaving a race from the pause menu. 
 So the CD stayed paused, and nothing in the menus plays a track. The mod resumes its drive whenever it is paused and
 the exit reason is not 0, and repeats a finished range itself instead of notifying. It logs the game's CD commands
 (only changes, at most 300 lines). MCI stop and close come only from the game's exit function (0x100325B0 ->
-0x10003030), where the music thread ends. The disc path (`MusicFiles = off`) is left as the game has it. The resume on leaving is not tested in the game yet.
+0x10003030), where the music thread ends. The disc path has the same fix since 0.6.0 (see below).
+
+### The disc (0.6.0)
+
+With `PlayMusic=2` (EAR) nothing plays under Wine; with `PlayMusic=1` the CD plays (tested by the user with a mounted
+image). So the mod now sets mode 1 whether or not the track files are there (`PlayMusic=0` is still respected) and,
+without them or with `MusicFiles = off`, passes the game's commands to winmm with the same fixes the emulated drive
+has:
+
+- Leaving a race while paused: the menus' track (the first one played after start-up) is played from its start.
+- After a pause the play goes on from the position read with MCI_STATUS_POSITION, also after volume 0.
+- MCI_TO at the last track is dropped, so track 13 plays and the range is never empty.
+- While the pause state is set the game drops MM_MCINOTIFY: the mod looks at the drive once a second and plays the
+  track again if it has stopped.
+- Errors of play, pause, stop and close are logged and not returned (on an error the game closes the device).
+
+The volume on the disc stays on/off, as the game has it. The file path is kept as it was. The disc path is not tested
+in the game yet.
+

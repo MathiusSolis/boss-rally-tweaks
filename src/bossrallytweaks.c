@@ -30,7 +30,7 @@
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
 
-#define VERSION "0.5.3"
+#define VERSION "1.0"
 #define SECTION "BossRallyTweaks"
 
 /* BRGlide.dll, RVAs */
@@ -1135,15 +1135,19 @@ static void PatchDistance(void)
 /* ---- music ----
  * The game has two ways of playing the CD (BossRally.ini PlayMusic): 2, the default, through the EAR library
  * (earpds.dll, packed; the third-party patch for today's Windows redirects its calls), and 1, MCI "cdaudio" calls
- * from the game's own thread. With the track files present the mod has the game use 1, and its mciSendCommandA
- * import leads to the mod: a CD of 13 tracks played from the files, or (MusicFiles = off) winmm and the disc,
- * switchable while the game
- * runs. The game's commands: open "cdaudio", set the TMSF time format, status (number of tracks, current track), play
+ * from the game's own thread. The mod has the game use 1 (nothing plays with 2 under Wine) and its mciSendCommandA
+ * import leads to the mod, which drives either an emulated CD of 13 tracks played from Music\TrackNN.ogg (INI
+ * MusicFiles = auto and all twelve files there) or the disc, through winmm; switchable while the game runs. The
+ * game's commands: open "cdaudio", set the TMSF time format, status (number of tracks, current track), play
  * from a track to the start of the last one with a notification (on which the game plays its track again), pause, stop,
- * close. The game has no volume in this mode (0 stops the music, anything else plays it), so its volume function is
+ * close. The game has no volume in this mode (0 pauses the music, anything else plays it), so its volume function is
  * hooked: 0 to 255, the game's own scale, 255 = the files' full level. A dedicated thread decodes and plays (waveOut,
- * 4 buffers of 40 ms). A play with a notification is repeated by the thread itself, as the game would ask: the game
- * ignores the notification while its pause state is set, which it still is after a quit to the menus.
+ * 4 buffers of 40 ms; the disc only has on/off). The game plays its track again on the notification that a play
+ * ended, but ignores it while its pause state is set, as it still is after leaving a race: the thread repeats the
+ * files by itself, and the disc is looked at once a second.
+ *
+ * On the disc the game would also start a track over after a pause (the mod goes on from the paused position), and it
+ * leaves the last track out (the mod plays to the end of the disc).
  *
  * Leaving a race from the pause menu leaves the CD paused: after a quit the game never resumes it, and leaving a
  * championship race it asks to, but with its pause state still set, so the request is dropped. The mod resumes, once
@@ -1177,10 +1181,17 @@ static int g_menu_track;            /* the track the game plays in its menus (it
 
 typedef MCIERROR (WINAPI *MciCommand)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
 static MciCommand g_mci;              /* winmm's; not NULL: the import is hooked */
-static int g_music_files;             /* the CD is the files now (INI MusicFiles = auto) */
+static int g_have_files;              /* all the track files are there */
+static int g_music_files;             /* the CD is the files now (they are there and INI MusicFiles = auto) */
 static int g_resume;                  /* the next play goes on from where the pause left it */
 static int g_volume = 255;            /* as the game last set it */
 static volatile LONG g_gain = 0x10000;
+/* What the game has asked of the drive, the files or the disc. */
+static struct {
+    int playing, paused;
+    int track;                        /* of the last play */
+    DWORD position;                   /* TMSF where the disc was paused, 0 = not known */
+} g_cd;
 
 /* What the game's thread asks of the music thread. */
 static struct {
@@ -1437,8 +1448,6 @@ static MCIERROR CdCommand(UINT msg, DWORD_PTR flags, DWORD_PTR param)
             end = track;
         MusicLog("MCI play %d to %d (flags %X, after resume %d, paused %d)", track, end, (unsigned int)flags, resume,
                  g_music.paused);
-        if (!g_menu_track)
-            g_menu_track = track;    /* the first play after start-up is the menus' track */
         if (resume && g_music.paused && g_music.playing && g_music.track == track) {
             MusicPause(0);
             return 0;
@@ -1468,9 +1477,52 @@ static MCIERROR CdCommand(UINT msg, DWORD_PTR flags, DWORD_PTR param)
     return MCIERR_UNSUPPORTED_FUNCTION;
 }
 
+/* A play on the disc: through winmm, to the end of the disc where the game stops at the last track's start, and
+ * after a pause from where it was. A failed command is logged and not told to the game, which would close its CD. */
+static MCIERROR DiscPlay(MCIDEVICEID device, DWORD_PTR flags, const MCI_PLAY_PARMS *p, int resume)
+{
+    MCI_PLAY_PARMS play = *p;
+    MCIERROR error;
+    if ((flags & MCI_TO) && MCI_TMSF_TRACK(play.dwTo) >= MUSIC_LAST)
+        flags &= ~(DWORD_PTR)MCI_TO;
+    if (resume && g_cd.paused && g_cd.track == MCI_TMSF_TRACK(p->dwFrom) && g_cd.position)
+        play.dwFrom = g_cd.position;
+    error = g_mci(device, MCI_PLAY, flags, (DWORD_PTR)&play);
+    MusicLog("disc play from %d:%02d:%02d (flags %X, after resume %d, error %u)", MCI_TMSF_TRACK(play.dwFrom),
+             MCI_TMSF_MINUTE(play.dwFrom), MCI_TMSF_SECOND(play.dwFrom), (unsigned int)flags, resume,
+             (unsigned int)error);
+    return 0;
+}
+
+/* The other commands to the disc. */
+static MCIERROR Disc(MCIDEVICEID device, UINT msg, DWORD_PTR flags, DWORD_PTR param)
+{
+    MCIERROR error;
+    if (msg == MCI_PAUSE) {
+        MCI_STATUS_PARMS status = {0};
+        status.dwItem = MCI_STATUS_POSITION;
+        g_cd.position = 0;
+        if (!g_mci(device, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)&status) &&
+            MCI_TMSF_TRACK(status.dwReturn) >= MUSIC_FIRST && MCI_TMSF_TRACK(status.dwReturn) <= MUSIC_LAST)
+            g_cd.position = (DWORD)status.dwReturn;
+    }
+    error = g_mci(device, msg, flags, param);
+    if (msg == MCI_OPEN)
+        MusicLog("disc open (error %u)", (unsigned int)error);
+    if (msg == MCI_PAUSE || msg == MCI_STOP || msg == MCI_CLOSE) {
+        MusicLog("disc %s (error %u)", msg == MCI_PAUSE ? "pause" : msg == MCI_STOP ? "stop" : "close",
+                 (unsigned int)error);
+        if (msg == MCI_CLOSE)
+            MusicShutdown();         /* left over from the files, if the option was switched */
+        return 0;
+    }
+    return error;
+}
+
 /* In place of BRGlide.dll's mciSendCommandA. */
 static MCIERROR WINAPI MusicMci(MCIDEVICEID device, UINT msg, DWORD_PTR flags, DWORD_PTR param)
 {
+    MCIERROR result;
     if (g_music_files && msg == MCI_OPEN && param && (flags & MCI_OPEN_TYPE) && !(flags & MCI_OPEN_TYPE_ID)) {
         MCI_OPEN_PARMSA *p = (MCI_OPEN_PARMSA *)param;
         if (p->lpstrDeviceType && !_stricmp(p->lpstrDeviceType, "cdaudio")) {
@@ -1479,17 +1531,53 @@ static MCIERROR WINAPI MusicMci(MCIDEVICEID device, UINT msg, DWORD_PTR flags, D
             return 0;
         }
     }
-    return device == CD_DEVICE ? CdCommand(msg, flags, param) : g_mci(device, msg, flags, param);
+    if (msg == MCI_PLAY && param && (flags & MCI_FROM)) {
+        const MCI_PLAY_PARMS *p = (const MCI_PLAY_PARMS *)param;
+        int track = MCI_TMSF_TRACK(p->dwFrom);
+        if (!g_menu_track)
+            g_menu_track = track;    /* the first play after start-up is the menus' track */
+        if (device == CD_DEVICE) {
+            result = CdCommand(msg, flags, param);
+        } else {
+            result = DiscPlay(device, flags, p, g_resume);
+            g_resume = 0;
+        }
+        if (!result) {
+            g_cd.playing = 1;
+            g_cd.paused = 0;
+            g_cd.track = track;
+        }
+        return result;
+    }
+    if (msg == MCI_PAUSE)
+        g_resume = 0;
+    result = device == CD_DEVICE ? CdCommand(msg, flags, param) : Disc(device, msg, flags, param);
+    if (msg == MCI_PAUSE)
+        g_cd.paused = 1;            /* after Disc, which read the position */
+    else if (msg == MCI_STOP || msg == MCI_CLOSE)
+        g_cd.playing = g_cd.paused = 0;
+    return result;
+}
+
+/* Play from a track to the end of the CD, on whichever drive the game holds, as the game itself would ask. */
+static void Replay(int track)
+{
+    MCI_PLAY_PARMS play = {0};
+    play.dwCallback = (DWORD_PTR)*(HWND *)(g_base + RVA_CD_WINDOW);
+    play.dwFrom = MCI_MAKE_TMSF(track, 0, 0, 0);
+    MusicMci(*(volatile MCIDEVICEID *)(g_base + RVA_CD_DEVICE), MCI_PLAY, MCI_NOTIFY | MCI_FROM, (DWORD_PTR)&play);
 }
 
 static void GameVolume(int volume)
 {
-    /* The files take the level; the game is told "on", or it would stop the track at 0. The disc only has on/off. */
+    /* The files take the level; the game is told "on", or it would pause the track at 0. The disc only has on/off. */
     ((void (__cdecl *)(int))(g_base + RVA_MUSIC_VOLUME))(g_music_files ? 1 : volume);
 }
 
 static void __cdecl MusicVolume(int volume)
 {
+    if (!g_music_files && !g_volume && (volume & 0xFF))
+        g_resume = 1;                /* the disc goes on where volume 0 paused it */
     g_volume = volume & 0xFF;
     g_gain = (g_volume * 0x10000) / 255;
     MusicLog("volume %d", g_volume);
@@ -1516,21 +1604,22 @@ static void __cdecl MessageLoop(void)
     ((void (__cdecl *)(void))(g_base + RVA_MESSAGE_LOOP))();
 }
 
-/* INI MusicFiles: auto (the files) or off (the disc). */
+/* INI MusicFiles: auto (the files, if all are there) or off (the disc). */
 static int WantFiles(void)
 {
     char value[32];
     GetPrivateProfileStringA(SECTION, "MusicFiles", "auto", value, sizeof value, g_ini);
-    return _strnicmp(value, "off", 3) != 0;
+    return g_have_files && _strnicmp(value, "off", 3) != 0;
 }
 
-/* MusicFiles changed while the game runs: stop one drive, give the game the other's id, and have it play its track
- * again, as it does when a play ends. While paused it ignores that, and plays the track when it resumes. */
+/* MusicFiles changed while the game runs: stop one drive, give the game the other's id, and play the track on it.
+ * A paused one is played by the game when it resumes. */
 static void MusicSwitch(int files)
 {
     volatile MCIDEVICEID *device = (volatile MCIDEVICEID *)(g_base + RVA_CD_DEVICE);
     MCI_GENERIC_PARMS generic = {0};
     g_music_files = files;
+    g_cd.position = 0;
     if (*(volatile int *)(g_base + RVA_CD_OPEN) <= 0 || *(volatile int *)(g_base + RVA_MUSIC_MODE) != 1)
         return;
     if (files) {
@@ -1557,21 +1646,38 @@ static void MusicSwitch(int files)
     *(volatile int *)(g_base + RVA_CD_READY) = 1;
     *(volatile int *)(g_base + RVA_CD_FIRST) = MUSIC_FIRST;
     *(volatile int *)(g_base + RVA_CD_LAST) = MUSIC_LAST;
+    if (g_cd.playing && !g_cd.paused)
+        Replay(g_cd.track);
     GameVolume(g_volume);
-    if ((files || g_volume) && *(volatile int *)(g_base + RVA_CD_PLAYING))
-        PostMessageA(*(HWND *)(g_base + RVA_CD_WINDOW), MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, *device);
 }
 
 /* Once per frame, on the game's thread. */
 static void MusicFrame(void)
 {
-    if (!g_mci)
+    static DWORD looked;
+    MCI_STATUS_PARMS status = {0};
+    DWORD now;
+    if (!g_mci || !g_cd.playing)
         return;
-    if (g_music_files && g_music.playing && g_music.paused &&
-        *(volatile int *)(g_base + RVA_RACE_EXIT) != 0) {
-        /* Back to the menus: their track from its start, as at start-up (the game itself never plays it again). */
-        MusicLog("race left while paused: the menus' track %d from its start", g_menu_track ? g_menu_track : MUSIC_FIRST);
-        MusicCommand(1, g_menu_track ? g_menu_track : MUSIC_FIRST, 0, MUSIC_LAST, 1);
+    if (g_cd.paused) {
+        if (*(volatile int *)(g_base + RVA_RACE_EXIT) != 0 && (g_music_files || g_volume)) {
+            /* Back to the menus: their track from its start, as at start-up (the game never plays it again). */
+            MusicLog("race left while paused: the menus' track %d from its start", g_menu_track);
+            g_resume = 0;
+            Replay(g_menu_track);
+        }
+        return;
+    }
+    /* While its pause state is set the game drops the notification that the disc's play ended. */
+    now = GetTickCount();
+    if (g_music_files || !*(volatile int *)(g_base + RVA_PAUSE_STATE) || now - looked < 1000)
+        return;
+    looked = now;
+    status.dwItem = MCI_STATUS_MODE;
+    if (!g_mci(*(volatile MCIDEVICEID *)(g_base + RVA_CD_DEVICE), MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)&status) &&
+        status.dwReturn == MCI_MODE_STOP) {
+        MusicLog("disc stopped: track %d again", g_cd.track);
+        Replay(g_cd.track);
     }
 }
 
@@ -1583,11 +1689,12 @@ static void PatchMusic(void)
     HMODULE owner = NULL;
     DWORD old;
     int i;
-    for (i = MUSIC_FIRST; i <= MUSIC_LAST; i++) {
+    g_have_files = 1;
+    for (i = MUSIC_FIRST; i <= MUSIC_LAST && g_have_files; i++) {
         TrackPath(i, path);
         if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
-            Log("Music: %s is not there, the game's music left as it is", path);
-            return;
+            Log("Music: %s is not there, the disc is used", path);
+            g_have_files = 0;
         }
     }
     /* winmm's own function (the ASI loader's winmm.dll or the system's) */
@@ -1612,7 +1719,7 @@ static void PatchMusic(void)
     Hook(loop, 1, (const void *)MessageLoop);
     Hook(g_volume_calls, COUNT(g_volume_calls), (const void *)MusicVolume);
     Hook(g_resume_calls, COUNT(g_resume_calls), (const void *)MusicResume);
-    Log("Music: %s", g_music_files ? "from the files in Music" : "from the disc (MusicFiles = off)");
+    Log("Music: %s", g_music_files ? "from the files in Music" : "from the disc");
 }
 
 /* ---- the pause menu ----
@@ -1725,7 +1832,7 @@ static void Change(int row, int dir)
         IniSet("Hud", g_hud_43 ? "4:3" : "stretched");
         break;
     case O_MUSIC:
-        if (!g_mci) return;
+        if (!g_mci || !g_have_files) return;
         MusicSwitch(!g_music_files);
         IniSet("MusicFiles", g_music_files ? "auto" : "off");
         break;
@@ -1826,7 +1933,7 @@ static const char *Color(int chosen)
 static void Line(const char *s, int x, int y, int size)
 {
     int (__cdecl *width)(const char *, int) = (int (__cdecl *)(const char *, int))(g_base + RVA_TEXT_WIDTH);
-    while (size > 10 && width(s, size) > 304)
+    while (size > 10 && width(s, size) > 600)          /* only if it would not fit on the 640-wide screen */
         size--;
     TextSize(size);
     Text(s, x, y);
@@ -1867,7 +1974,7 @@ static void OptionText(int row, char *out, int size)
         break;
     case O_MUSIC:
         name = "MUSIC FROM FILES";
-        ok = g_mci != NULL;                     /* not without all the track files */
+        ok = g_mci && g_have_files;             /* not without all the track files */
         def = g_music_files;
         strcpy(value, g_music_files ? "ON" : "OFF");
         break;
