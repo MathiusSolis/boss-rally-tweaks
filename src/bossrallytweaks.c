@@ -8,6 +8,8 @@
  *   the same factor (and its vertical view kept), the culling frustum with it, and the 2D (HUD, menus) is squeezed back
  *   to its 4:3 shape in the middle of the screen. The wider view shows more of the track than the game has room for,
  *   so the list of visible cells and the matrix pool are moved into bigger ones of ours.
+ * - Draw distance: the game's far plane (400 units) culls the track and clips the projection; it can be moved up to
+ *   the whole track, with a bigger display list of ours for the extra objects.
  */
 #include <windows.h>
 #include <math.h>
@@ -16,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VERSION "0.1.1"
+#define VERSION "0.2.1"
 #define SECTION "BossRallyTweaks"
 
 /* BRGlide.dll, RVAs */
@@ -50,6 +52,19 @@ static const unsigned int g_particle_calls[] = {0x11854, 0x11887, 0x118C0, 0x118
 #define VERTEX_STRIDE     0x68
 #define VERTEX_W          0x58        /* clip space w */
 #define OOW_NO_DEPTH      0x37800080u /* the oow (1/65535) it gives geometry drawn without the depth buffer */
+#define RVA_FAR           0xAA040u    /* float, 400: far plane of the views (culling and projection) */
+#define RVA_FRAME_START   0x2B997u    /* (views, mode): starts the frame's display list */
+#define RVA_DLIST_BASE    0x6E79D4u   /* a frame's list starts at base + 0x200 + frame * 96000 */
+#define DLIST_STRIDE      96000
+#define RVA_DLIST_CHECK   0x2D0D4u    /* cmp [commands], 12000: the game's "HUGE_GLIST_ERROR" */
+#define RVA_DLIST_COUNT   0x6E8200u
+#define RVA_DLIST_PEAK    0x6ED6F0u   /* the most commands a frame has had */
+#define RVA_OBJECTS       0x6EED3Cu   /* objects of the loaded track */
+#define RVA_LISTED        0x35FB9Cu   /* objects of the visible cells of the last view (room for 2048) */
+#define DLIST_COMMANDS    65536       /* per frame (the game has room for 12000) */
+#define FAR_GAME          400.0f
+#define DEFAULT_DISTANCE  3.0f        /* DrawDistance's default: 1200 units */
+#define ALL_FACTOR        7.25f       /* the most: 2900 units, the diagonal of the 2048 x 2048 track grid */
 #define CELLS             4096        /* visible cells of the 64x64 track grid (the game has room for 192) */
 #define MATRICES          4096
 /* The operands in the game's code that address its list of visible cells: {RVA of the operand, what it points to}.
@@ -61,6 +76,8 @@ static const struct { unsigned int at, to; } g_cell_refs[] = {
 #define CELLS_AT          0x35F7E8u
 #define CELLS_END         0x35FAE9u
 
+static const unsigned int g_frame_calls[] = {0x2BF2D, 0x2BF41};
+
 #define COUNT(a) (sizeof(a) / sizeof(a)[0])
 
 static char g_ini[MAX_PATH], g_logpath[MAX_PATH];
@@ -68,6 +85,8 @@ static unsigned char *g_base;           /* BRGlide.dll */
 static float g_shape = 4.0f / 3.0f;     /* width / height of the picture on the screen */
 static float g_fov;                     /* INI FieldOfView in degrees; 0 = auto */
 static int g_vsync, g_hud_43 = 1;
+static float g_distance = 1.0f;         /* INI DrawDistance, as a factor of the game's */
+static int g_room;                      /* the bigger cell list and matrix pool are in place */
 static int g_narrow;                    /* the current viewport is a small one (rear view mirror), kept 4:3 */
 static int g_2d;                        /* drawing a 2D rectangle */
 float g_particle_scale = 1.0f;          /* used from assembly */
@@ -355,6 +374,40 @@ static void *__cdecl Matrix(void)
     return g_matrices[*(volatile int *)(g_base + RVA_FRAME) & 1][n];
 }
 
+/* ---- draw distance ---- */
+
+static unsigned int g_dlist[2][DLIST_COMMANDS * 2];
+
+/* Point the game's display list of this frame at ours: it computes base + 0x200 + frame * 96000 from it. */
+static void __cdecl FrameStart(void *views, int mode)
+{
+    int frame = *(volatile int *)(g_base + RVA_FRAME) & 1;
+    *(volatile unsigned int *)(g_base + RVA_DLIST_BASE) =
+        (unsigned int)(UINT_PTR)g_dlist[frame] - 0x200u - (unsigned int)(frame * DLIST_STRIDE);
+    ((void (__cdecl *)(void *, int))(g_base + RVA_FRAME_START))(views, mode);
+}
+
+/* How close a frame has come to the game's limits, for the log. */
+static void DistancePeaks(void)
+{
+    static int told_commands = 6000, told_listed, told_objects;
+    int commands = *(volatile int *)(g_base + RVA_DLIST_PEAK);
+    int listed = *(volatile int *)(g_base + RVA_LISTED);
+    int objects = *(volatile int *)(g_base + RVA_OBJECTS);
+    if (objects != told_objects) {
+        told_objects = objects;
+        Log("Track with %d objects", objects);
+    }
+    if (commands > told_commands) {
+        told_commands = commands + 999;
+        Log("A frame used %d display list commands (the game has room for 12000)", commands);
+    }
+    if (listed > told_listed) {
+        told_listed = listed + 99;
+        Log("A view listed %d objects", listed);
+    }
+}
+
 /* Once per frame: log when a frame first needed more than the game had room for, and each new high. */
 static void Peaks(void)
 {
@@ -511,6 +564,7 @@ static void WINAPI Swap(int interval)
     int w = ScreenW(), h = ScreenH();
     g_swap(interval);
     Peaks();
+    DistancePeaks();
     if (w != told_w || h != told_h) {
         told_w = w;
         told_h = h;
@@ -683,6 +737,7 @@ static void PatchWide(void)
         Log("Wide screen: cell list or matrix pool not as expected, left as it is");
         return;
     }
+    g_room = 1;
     g_triangle = (TriangleFn)real[0];
     g_polygon = (PolygonFn)real[1];
     g_clip = (ClipFn)real[2];
@@ -710,6 +765,30 @@ static void PatchWide(void)
     Log("Room for %d track cells and %d matrices per frame", CELLS, MATRICES);
 }
 
+/* The far plane, and room for what it brings in. Needs the bigger cell list of PatchRoom. */
+static void PatchDistance(void)
+{
+    float *far_at = (float *)(g_base + RVA_FAR), value = FAR_GAME * g_distance;
+    unsigned char *check = g_base + RVA_DLIST_CHECK;
+    unsigned int address = (unsigned int)(UINT_PTR)(g_base + RVA_DLIST_COUNT), limit = DLIST_COMMANDS - 512;
+    if (g_distance <= 1.0f) {
+        Log("Draw distance: the game's");
+        return;
+    }
+    /* cmp [count], 12000 */
+    if (!g_room || *far_at != FAR_GAME || check[0] != 0x81 || check[1] != 0x3D || memcmp(check + 2, &address, 4) ||
+        memcmp(check + 6, "\xE0\x2E\x00\x00", 4) || !AllCall(g_frame_calls, COUNT(g_frame_calls), RVA_FRAME_START)) {
+        Log("Draw distance: code not as expected, left as it is");
+        return;
+    }
+    Hook(g_frame_calls, COUNT(g_frame_calls), (const void *)FrameStart);
+    if (!Write(check + 6, &limit, 4) || !Write(far_at, &value, 4)) {
+        Log("Draw distance: could not be written");
+        return;
+    }
+    Log("Draw distance: far plane %.0f (%.2f times the game's)", value, g_distance);
+}
+
 static void Patch(const char *when)
 {
     static int done;
@@ -720,6 +799,7 @@ static void Patch(const char *when)
     Log("BRGlide.dll at %p (%s)", g_base, when);
     PatchVSync();
     PatchWide();
+    PatchDistance();
 }
 
 /* ---- waiting for BRGlide.dll ---- */
@@ -788,6 +868,14 @@ static void ReadIni(void)
         g_fov = (float)(degrees < 30.0 ? 30.0 : degrees > 150.0 ? 150.0 : degrees);
         Log("Field of view: %.0f degrees across", g_fov);
     }
+    /* DrawDistance: times the game's 400 units, 1 (the game's) to 7.25 (the whole track) */
+    GetPrivateProfileStringA(SECTION, "DrawDistance", "", value, sizeof value, g_ini);
+    degrees = value[0] ? strtod(value, NULL) : DEFAULT_DISTANCE;
+    if (degrees < 1.0 || degrees > ALL_FACTOR)
+        Log("DrawDistance = %s: a number from 1 to %.2f is expected, %s used", value, ALL_FACTOR,
+            degrees < 1.0 ? "1" : "7.25");
+    g_distance = (float)(degrees < 1.0 ? 1.0 : degrees > ALL_FACTOR ? ALL_FACTOR : degrees);
+    Log("Draw distance: x%.2f, %.0f units (the game's is 400)", g_distance, g_distance * 400.0f);
     g_shape = ScreenShape();
 }
 

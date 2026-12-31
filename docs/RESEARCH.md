@@ -112,3 +112,51 @@ The vertex loaders used with the depth test off (0x10023110, 0x10023360) store o
 1/w. The speedometer needle (0x100140B0, orthographic, untextured: triangles at 0x10020CF0 -> 0x1001FF60) is drawn
 that way, as is the sky (perspective). The mod tells them apart by the clip w kept in the interpreter's vertex
 (0x105CE318 + i * 0x68, w at +0x58): 1 for the orthographic projection.
+
+## Draw distance (0.2.0)
+
+The track is in memory as a whole (objects per track: amazon 744, coast 673, desert 804, mine 597, mountain 615,
+race 386, bonus 264; object count at offset 0x64 of the `.trk`, big-endian, kept at 0x106EED3C). What is drawn each
+frame comes from a 64x64 grid of 32-unit cells around the track.
+
+### What limits it by distance
+
+| What | VA |
+|---|---|
+| Far distance, 400, only read by the scene (0x10011FA0): culling frustum (0x1002D362) and guPerspective (0x1002D534). Two players: x0.65; rear view mirror: x0.2 culling, x0.3 projection | 0x100AA040 |
+| Frustum edges rasterised into the grid mask; coordinates clamped to the grid | 0x10034010, 0x10033D30, 0x10033CE0 |
+| Visible cells sorted by distance; their objects listed once each (room for 2048) | 0x1000E320, list 0x1035E710 |
+| Cells beyond 1 (or 9) cells squared: the object's display list as is; nearer ones go through 0x1000CBA0 | 0x102E16A8 |
+| Cells farther than (3 - far/32) cells: geometry mode 0x800000 set | 0x102E170C, far kept at 0x106E72A0 |
+| Cars, culled with the same grid mask | 0x10009FC0, 0x10033FD0 |
+
+Not distance limits: objects are hidden by flags of the track under the camera (object +0x48 against 0x10396EB4,
+gathered from +0x4A) and by race mode (object +0x4C against 0x1035F7E0). Both are left alone.
+
+The sky (0x10015630) is drawn first, without depth. No other background or horizon layer was found.
+
+### Depth and fog
+
+- Depth is a W buffer (grDepthBufferMode(2), 0x1001DFC8): its precision does not depend on the near and far planes,
+  so only the far plane moves and the near one stays at 0.8.
+- Fog only in weather (0x106ED6A8): a Glide fog table, linear in the eye distance (0x10023AA0), set per weather to
+  -40..220, -100..300 or 60..200 units. It does not depend on the far plane, and it already covers what is beyond
+  200 to 300 units: a longer draw distance shows only in clear weather.
+
+### The display list
+
+| What | VA |
+|---|---|
+| Frame's list: base + 0x200 + frame x 96000 (12000 commands), two frames | base 0x106E79D4, set once at 0x1002DEC9 |
+| Frame start, computes the list's address; calls 0x1002BF2D, 0x1002BF41 | 0x1002B997 |
+| Frame end: "HUGE_GLIST_ERROR" past 12000 commands (immediate at 0x1002D0DA) | 0x1002D0D4 |
+| Most commands a frame has had | 0x106ED6F0 |
+
+Each listed object adds a few commands, per view, so a whole track can pass 12000, and past the second buffer lie the
+game's globals. With `DrawDistance` above original the mod sets the base at each frame start so that the list falls in
+its own buffers (65536 commands each) and raises the check. The second display list, the vertex buffer (0x1000CB20)
+only serve near objects, cars and skid marks.
+
+`DrawDistance`: a multiple of the game's far plane, from 1 (400 units, nothing patched) to 7.25 (2900, the grid's
+diagonal); 3 (1200) by default. The log gives the track's objects and the peaks of commands, listed objects, cells and
+matrices.
