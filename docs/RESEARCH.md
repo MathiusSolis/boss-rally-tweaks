@@ -205,8 +205,63 @@ its own buffers (65536 commands each) and raises the check. The second display l
 only serve near objects, cars and skid marks.
 
 `DrawDistance`: a multiple of the game's far plane, from 1 (400 units, nothing patched) to 7.25 (2900, the grid's
-diagonal); 3 (1200) by default. The log gives the track's objects and the peaks of commands, listed objects, cells and
+diagonal), the default since 0.5.2 (3 before). The log gives the track's objects and the peaks of commands, listed objects, cells and
 matrices.
+
+## Menus (0.5.0, 0.5.1)
+
+### Input and pause menu (race)
+
+| What | VA |
+|---|---|
+| Input reader: `int (int *, int *)`, returns the new presses of this logic step and stores them | 0x100706D0, call 0x10059E7D, stored at 0x118EEBE8 |
+| Presses while paused (action numbers): left (0) 1, right (1) 2, accelerate (2) 4, up (12) 0x1000, down (13) 0x2000, accept (14) 0x8000; Esc (15) alone 0x4000 | 0x10070A09, 0x1007120B-0x1007126E |
+| Pause logic, once per step: up/down (mod 6, item 1 skipped in network games), accept through a jump table (item <= 5), volumes | 0x1001BC37-0x1001C57A |
+| Pause item (0 Continue, 1 Restart, 2 Music, 3 SFX, 4 Quit Race / Championship, 5 Quit Game) | 0x105BC8DC |
+| "Open the pause menu" flag, set by Esc, taken only while racing (state 0) | 0x10226A50, taken at 0x1001C04B |
+| Drawing, inside the scene: state 2 (quit question) 0x10012C57, state 1 (menu) 0x10012D33-0x10012F14 | 0x10012C46 |
+| Text: string(n), plain colours, centred, size, draw(s, x, y), width(s, size); 320 x 240 | 0x1006D280, 0x10016820, 0x10016830, 0x100168B0, 0x100168C0, 0x10016980 |
+| Colour prefixes: `%ry` item, `%y1` highlighted; strings of BRString.dll (0xF5-0x108 pause menu) | 0x100A6B60, 0x100A6B64 |
+
+The font has capitals only (lower case maps to the same glyphs) and no parentheses or brackets (they draw as a full
+stop). The pause menu plays no sounds.
+
+Each bit is one action, and `BossRally.cfg` binds a key to several (keyboard: up arrow = accelerate and menu up, so it
+sets 0x1004; down arrow = brake, which sets nothing while paused, and menu down). Gamepad layouts bind one button or
+stick direction to accelerate and accept. The game takes accelerate only on Continue and only without a direction, so
+it is not a cancel button; there is none. 0.5.0 left the mod's page on bit 4, so the up arrow closed it (user test).
+0.5.1: on the page, Esc leaves; else a direction moves or changes; else accept; accelerate is ignored.
+
+The mod hooks the input call (handles the whole menu's up/down, and every press while its page is open) and replaces the
+drawing of state 1 with the same calls, the block moved 10 lines up and a seventh item, "Boss Rally Tweaks", between SFX
+Volume and Quit Race. The game's own accept ignores item 6.
+
+**Pause menu coming back after Continue** (the original game's, at any frame rate): Esc pressed while paused does
+nothing visible but leaves the flag set, and the first step after Continue takes it. The mod clears the flag while
+paused (not in network games, where other players use it).
+
+All settings but `Aspect` apply live. `DrawDistance` is now patched at any value (list and hooks in place at 1 too); at 1
+the far plane, the frustum corners (0.75) and the hide test are the game's. `FieldOfView` is read by the projection and
+culling hooks every frame. The vertex and particle work is unchanged: particle sizes do not follow a zoomed or widened
+field of view (only the screen's stretch).
+
+### Front end (main menu), analysed, not patched
+
+640 x 480 pictures from `Images\` (loaded by 0x10056260): background `work1a.BMP` (black, a blue blob of joined circles
+from about y 40 to 295, the logo below from y 305), one icon per main menu entry drawn in the left circle (`qr`, `ta`,
+`champ`, `mp`, `op`, 101 x 109), `bgdim.BMP`, `listbox*.BMP`.
+
+The main menu is a text list, not a picture. Page builder 0x100425E0: title "Main Menu" at y 10; Championship,
+Multiplayer, Time Attack, Quick Race, Options, Credits, Quit at x 195, y 125 to 239, every 19 (offsets -19 to -114 at
+0x10077648..0x1007765C, shared with other pages). The central circle has room for one more row: above Championship
+(y 106), or below Quit (y 258) over the background's "Made in Seattle" text; a clean insertion moves rows.
+
+Each page is an object of the game's widget framework: page `operator new(200)` + 0x10041B60, builder at +4; dialog
+`new(0x348)` + 0x100418C0; widgets `new(0x1E214)` + 0x10040B10, vtable +0x38 create(parent, x, y, flags, 2, 5, a, image),
++0x34 set text(string, 1, 1, colours), callbacks at +8 (action) and +0xC (focus); Options' action 0x1003E730 builds page
+0x100451F0, Back 0x1003F9C0. An entry of the mod there needs a row in this builder and a page builder of its own with the
+toggles, the back action and texts refreshed when the INI changes. The calling convention of the actions, the page's
+lifetime and mouse handling are still to be confirmed.
 
 ## Music (0.3.0)
 

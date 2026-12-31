@@ -12,6 +12,7 @@
  * - Draw distance: the game's far plane (400 units) culls the track and clips the projection; it can be moved up to
  *   the whole track, with a bigger display list of ours for the extra objects. The culling frustum then reaches it at
  *   the sides too, and the objects a piece of the track hides are only hidden within the game's 400 units.
+ * - Menu: the pause menu has a BOSS RALLY TWEAKS line with a page of the settings, applied at once and kept in the INI.
  * - Music (INI MusicFiles): the CD's audio tracks 2 to 13 played from Music\TrackNN.ogg next to the mod
  *   (tools/extract-music.sh), without the disc. See "music" below.
  *
@@ -29,7 +30,7 @@
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
 
-#define VERSION "0.4.0"
+#define VERSION "0.5.3"
 #define SECTION "BossRallyTweaks"
 
 /* BRGlide.dll, RVAs */
@@ -88,7 +89,7 @@ static const unsigned int g_particle_calls[] = {0x11854, 0x11887, 0x118C0, 0x118
 #define MAX_OBJECTS       2048        /* the game's own limit */
 #define DLIST_COMMANDS    65536       /* per frame (the game has room for 12000) */
 #define FAR_GAME          400.0f
-#define DEFAULT_DISTANCE  3.0f        /* DrawDistance's default: 1200 units */
+#define DEFAULT_DISTANCE  7.25f       /* DrawDistance's default: the whole track (2900 units) */
 #define ALL_FACTOR        7.25f       /* the most: 2900 units, the diagonal of the 2048 x 2048 track grid */
 #define CELLS             4096        /* visible cells of the 64x64 track grid (the game has room for 192) */
 #define MATRICES          4096
@@ -107,6 +108,8 @@ static const unsigned int g_corner_pushes[] = {0x2D4AF, 0x2D4CB, 0x2D4E7, 0x2D50
 
 #define COUNT(a) (sizeof(a) / sizeof(a)[0])
 
+static const int g_rates[] = {60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
+
 static char g_ini[MAX_PATH], g_logpath[MAX_PATH];
 static unsigned char *g_base;           /* BRGlide.dll */
 static float g_shape = 4.0f / 3.0f;     /* width / height of the picture on the screen */
@@ -115,6 +118,8 @@ static int g_vsync, g_hud_43 = 1;
 static int g_rate = 120;                /* INI FrameRate: frames per second, 0 = native (30, no interpolation) */
 static int g_interp_ok, g_draw_hooked;  /* the game's Interpolate variable and its wait loop's draw are ours */
 static float g_distance = 1.0f;         /* INI DrawDistance, as a factor of the game's */
+static int g_distance_ok, g_far_ok;     /* the far plane can be moved; the far scenery's culling is ours */
+static int g_vsync_ok;                  /* the swap interval is where it is expected */
 static int g_room;                      /* the bigger cell list and matrix pool are in place */
 static int g_narrow;                    /* the current viewport is a small one (rear view mirror), kept 4:3 */
 static int g_2d;                        /* drawing a 2D rectangle */
@@ -200,8 +205,8 @@ static int IniEdit(const char *in, int n, const char *key, const char *value, ch
 
 #define INI_MAX 65536
 
-/* One key written to the INI; IniPoll then reads it back and applies it. Not called yet: for the menu. */
-static void __attribute__((unused)) IniSet(const char *key, const char *value)
+/* One key written to the INI; IniPoll then reads it back and applies it. */
+static void IniSet(const char *key, const char *value)
 {
     static char in[INI_MAX], out[INI_MAX + 256];
     char tmp[MAX_PATH + 8];
@@ -893,8 +898,10 @@ static void PatchVSync(void)
         Log("VSync: bytes not as expected, left as it is");
         return;
     }
-    if (Write(at + 1, &value, 1))
+    if (Write(at + 1, &value, 1)) {
+        g_vsync_ok = 1;
         Log("VSync %s", g_vsync ? "on" : "off");
+    }
 }
 
 /* The swap (the limiter), the Interpolate variable and the wait loop's draw (native). */
@@ -1045,7 +1052,9 @@ static int __cdecl __attribute__((used)) Hidden(const unsigned char *object, uns
 {
     unsigned short bits;
     memcpy(&bits, object + 0x48, 2);
-    return (bits & *(volatile unsigned short *)(g_base + RVA_ZONES)) && (index >= MAX_OBJECTS || g_near[index]);
+    if (!(bits & *(volatile unsigned short *)(g_base + RVA_ZONES)))
+        return 0;
+    return g_distance <= 1.0f || index >= MAX_OBJECTS || g_near[index];     /* at 1: the game's own test */
 }
 
 /* The game has the object in esi, its number in edi, and jumps over it if the flags say "not zero". */
@@ -1070,7 +1079,6 @@ static int PatchFarScenery(void)
     unsigned char code[14] = {0xE8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
     unsigned int i, address = (unsigned int)(UINT_PTR)(g_base + RVA_ZONES);
     int rel = (int)((const unsigned char *)ZoneTest - (test + 5));
-    float corner = 1.0f;
     /* mov eax, [zones]; mov dx, [esi + 0x48]; and edx, eax; test dx, dx; jne */
     if (!AllCall(visible, 1, RVA_VISIBLE) || test[0] != 0xA1 || memcmp(test + 1, &address, 4) ||
         memcmp(test + 5, "\x66\x8B\x56\x48\x23\xD0\x66\x85\xD2\x0F\x85", 11))
@@ -1080,24 +1088,32 @@ static int PatchFarScenery(void)
             return 0;
     memcpy(code + 1, &rel, 4);
     Hook(visible, 1, (const void *)Visible);
-    if (!Write(test, code, sizeof code))
-        return 0;
-    for (i = 0; i < COUNT(g_corner_pushes); i++)
-        if (!Write(g_base + g_corner_pushes[i] + 1, &corner, 4))
-            return 0;
-    return 1;
+    return Write(test, code, sizeof code);
 }
 
-/* The far plane, and room for what it brings in. Needs the bigger cell list of PatchRoom. */
+/* The far plane and the culling frustum's far corners for this factor. On the game's thread, between frames. */
+static void SetDistance(float factor)
+{
+    float value = FAR_GAME * factor, corner = factor > 1.0f ? 1.0f : 0.75f;
+    unsigned int i;
+    g_distance = factor;
+    if (!g_distance_ok)
+        return;
+    if (!Write(g_base + RVA_FAR, &value, 4))
+        Log("Draw distance: could not be written");
+    for (i = 0; g_far_ok && i < COUNT(g_corner_pushes); i++)
+        if (!Write(g_base + g_corner_pushes[i] + 1, &corner, 4))
+            Log("Draw distance: a corner of the culling frustum could not be written");
+    Log("Draw distance: far plane %.0f (%.2f times the game's)", value, factor);
+}
+
+/* Room for what a farther plane brings in, then the distance of the INI. Needs the bigger cell list of PatchRoom. Done
+ * at 1 too, so that the distance can change while the game runs. */
 static void PatchDistance(void)
 {
-    float *far_at = (float *)(g_base + RVA_FAR), value = FAR_GAME * g_distance;
+    float *far_at = (float *)(g_base + RVA_FAR);
     unsigned char *check = g_base + RVA_DLIST_CHECK;
     unsigned int address = (unsigned int)(UINT_PTR)(g_base + RVA_DLIST_COUNT), limit = DLIST_COMMANDS - 512;
-    if (g_distance <= 1.0f) {
-        Log("Draw distance: the game's");
-        return;
-    }
     /* cmp [count], 12000 */
     if (!g_room || *far_at != FAR_GAME || check[0] != 0x81 || check[1] != 0x3D || memcmp(check + 2, &address, 4) ||
         memcmp(check + 6, "\xE0\x2E\x00\x00", 4) || !AllCall(g_frame_calls, COUNT(g_frame_calls), RVA_FRAME_START)) {
@@ -1105,15 +1121,15 @@ static void PatchDistance(void)
         return;
     }
     Hook(g_frame_calls, COUNT(g_frame_calls), (const void *)FrameStart);
-    if (!Write(check + 6, &limit, 4) || !Write(far_at, &value, 4)) {
+    if (!Write(check + 6, &limit, 4)) {
         Log("Draw distance: could not be written");
         return;
     }
-    Log("Draw distance: far plane %.0f (%.2f times the game's)", value, g_distance);
-    if (PatchFarScenery())
-        Log("Draw distance: full width at the far plane, hidden objects shown beyond 400 units");
-    else
+    g_distance_ok = 1;
+    g_far_ok = PatchFarScenery();
+    if (!g_far_ok)
         Log("Draw distance: culling or hide test not as expected, far scenery may be missing");
+    SetDistance(g_distance);
 }
 
 /* ---- music ----
@@ -1599,6 +1615,369 @@ static void PatchMusic(void)
     Log("Music: %s", g_music_files ? "from the files in Music" : "from the disc (MusicFiles = off)");
 }
 
+/* ---- the pause menu ----
+ * The game's pause menu (race state 1) has six items, 0 Continue to 5 Quit Game, moved through once per logic step
+ * from the bits its input reader makes, and drawn in the scene's display list by the game's own text function. The
+ * mod adds item 6, shown between SFX Volume and Quit Race, which opens a page of its settings: the mod takes the up and
+ * down of the menu (and all of the input while its page is open) out of those bits, and draws the whole menu itself
+ * with the game's text, colours and places. The game ignores item 6. Quit's "really?" question is left to the game.
+ *
+ * One key makes several bits, as each is the press of one of the game's actions and the same key can be bound to more
+ * than one: the up arrow is both menu up and accelerate. So in the menu a direction goes before anything else, and the
+ * accelerate bit, which the game only takes (without a direction) as a second "Continue", is never "back".
+ *
+ * Also here: Esc pressed while the game is paused sets the "open the pause menu" flag, which the game only takes while
+ * racing: the menu came back right after Continue. The flag is cleared while paused. */
+#define RVA_INPUT         0x706D0u    /* int (int *, int *): reads the input, returns and stores its new presses */
+#define CALL_INPUT        0x59E7Du
+#define RVA_INPUT_BITS    0x18EEBE8u
+#define RVA_PAUSE_DRAW    0x12D33u    /* test eax, eax (race state); je past the pause menu */
+#define RVA_PAUSE_AFTER   0x12F15u
+#define RVA_PAUSE_SWITCH  0x1BDDCu    /* cmp item, 5; ja: nothing happens for a sixth item */
+#define RVA_PAUSE_FLAG_AT 0x1C04Bu    /* mov edx, [flag] */
+#define RVA_ITEM_AT       0x12DB0u    /* mov eax, [item] */
+#define RVA_PAUSE_ITEM    0x5BC8DCu
+#define RVA_PAUSE_FLAG    0x226A50u   /* "open the pause menu" (Esc) */
+#define RVA_NETWORK       0x226A48u
+#define RVA_RACE_MODE     0xA9360u    /* 0: championship */
+#define RVA_MUSIC_LEVEL   0x0B71A6Cu  /* the two volumes as the menu shows them */
+#define RVA_SFX_LEVEL     0x0B71A68u
+#define RVA_COLOR_ITEM    0xA6B60u    /* "%.." prefixes: an item, the highlighted one */
+#define RVA_COLOR_CHOSEN  0xA6B64u
+#define RVA_VIEW_HEIGHT   0x6E9A2Cu   /* height of the 2D picture, 240 */
+#define RVA_STRING        0x6D280u    /* (number): a string of BRString.dll */
+#define RVA_TEXT_PLAIN    0x16820u    /* the game's text: colours from the string, */
+#define RVA_TEXT_CENTRE   0x16830u    /* centred, */
+#define RVA_TEXT_SIZE     0x168B0u    /* its height, */
+#define RVA_TEXT          0x168C0u    /* (string, x, y): drawn */
+#define RVA_TEXT_WIDTH    0x16980u    /* (string, height) */
+
+#define IN_LEFT   0x0001u
+#define IN_RIGHT  0x0002u
+#define IN_GAS    0x0004u    /* accelerate */
+#define IN_UP     0x1000u
+#define IN_DOWN   0x2000u
+#define IN_ESC    0x4000u
+#define IN_ENTER  0x8000u
+#define ITEM_MOD  6
+
+enum { O_FPS, O_FOV, O_DISTANCE, O_HUD, O_MUSIC, O_VSYNC, O_BACK, O_N };
+static int g_page, g_row;               /* the mod's page is open, and its highlighted row */
+
+static int Global(unsigned int rva) { return *(volatile int *)(g_base + rva); }
+
+/* The screen's own view in degrees across (FieldOfView = auto), rounded to 5: what the menu calls the default. */
+static int FovDefault(void)
+{
+    int v = (int)lroundf(atanf(tanf(15.0f * 3.14159265f / 180.0f) * g_shape) * 360.0f / 3.14159265f / 5.0f) * 5;
+    return v < 30 ? 30 : v > 150 ? 150 : v;
+}
+
+/* The next multiple of 5 degrees up (dir 1) or down (-1), round from 30 to 150. */
+static int FovStep(int fov, int dir)
+{
+    int v = dir > 0 ? (fov / 5 + 1) * 5 : ((fov + 4) / 5 - 1) * 5;
+    return v > 150 ? 30 : v < 30 ? 150 : v;
+}
+
+/* The option of "row" one step on (dir 1) or back (-1), applied and written to the INI. */
+static void Change(int row, int dir)
+{
+    static const float distances[] = {1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, ALL_FACTOR};
+    char value[16];
+    int i, n, v;
+    switch (row) {
+    case O_FPS:                                 /* native (0), then the list */
+        if (!g_draw_hooked) return;
+        n = (int)COUNT(g_rates) + 1;
+        for (i = 0; i < n - 1 && (i ? g_rates[i - 1] : 0) != g_rate; i++)
+            ;
+        i = (i + dir + n) % n;
+        g_rate = i ? g_rates[i - 1] : 0;
+        snprintf(value, sizeof value, "%d", g_rate);
+        IniSet("FrameRate", g_rate ? value : "native");
+        break;
+    case O_FOV:
+        if (!g_room) return;
+        v = FovStep(g_fov > 0.0f ? (int)lroundf(g_fov) : FovDefault(), dir);
+        g_fov = v == FovDefault() ? 0.0f : (float)v;
+        snprintf(value, sizeof value, "%d", v);
+        IniSet("FieldOfView", g_fov > 0.0f ? value : "auto");
+        break;
+    case O_DISTANCE:
+        if (!g_distance_ok) return;
+        n = (int)COUNT(distances);
+        if (dir > 0) {
+            for (i = 0; i < n && distances[i] <= g_distance; i++)
+                ;
+        } else {
+            for (i = n - 1; i >= 0 && distances[i] >= g_distance; i--)
+                ;
+        }
+        i = (i + n) % n;
+        SetDistance(distances[i]);
+        snprintf(value, sizeof value, "%g", distances[i]);
+        IniSet("DrawDistance", value);
+        break;
+    case O_HUD:
+        if (!g_room) return;
+        g_hud_43 = !g_hud_43;
+        IniSet("Hud", g_hud_43 ? "4:3" : "stretched");
+        break;
+    case O_MUSIC:
+        if (!g_mci) return;
+        MusicSwitch(!g_music_files);
+        IniSet("MusicFiles", g_music_files ? "auto" : "off");
+        break;
+    case O_VSYNC:
+        if (!g_vsync_ok) return;
+        g_vsync = !g_vsync;
+        PatchVSync();
+        IniSet("VSync", g_vsync ? "on" : "off");
+        break;
+    }
+}
+
+/* The next pause item in the order shown: Restart Race (1) is not there in a network game. */
+static int NextItem(int item, int dir)
+{
+    static const int order[] = {0, 1, 2, 3, ITEM_MOD, 4, 5};
+    int i, n = (int)COUNT(order);
+    for (i = 0; i < n - 1 && order[i] != item; i++)
+        ;
+    do
+        i = (i + dir + n) % n;
+    while (order[i] == 1 && Global(RVA_NETWORK));
+    return order[i];
+}
+
+/* The new presses of this logic step, as the game's menu is to see them. */
+static unsigned int MenuInput(unsigned int bits)
+{
+    volatile int *item = (volatile int *)(g_base + RVA_PAUSE_ITEM);
+    int state = Global(RVA_PAUSE_STATE);
+    if (state && !Global(RVA_NETWORK))
+        *(volatile int *)(g_base + RVA_PAUSE_FLAG) = 0;
+    if (state != 1 || Global(RVA_RACE_EXIT)) {
+        g_page = 0;
+        return bits;
+    }
+    if (*item != ITEM_MOD)
+        g_page = 0;                             /* a new pause starts at Continue */
+    if (g_page) {
+        if (bits & IN_ESC)
+            g_page = 0;
+        else if (bits & (IN_UP | IN_DOWN))
+            g_row = (g_row + (bits & IN_UP ? O_N - 1 : 1)) % O_N;
+        else if (bits & (IN_LEFT | IN_RIGHT))
+            Change(g_row, bits & IN_LEFT ? -1 : 1);
+        else if (bits & IN_ENTER) {
+            if (g_row == O_BACK)
+                g_page = 0;
+            else
+                Change(g_row, 1);
+        }
+        return 0;
+    }
+    if (bits & (IN_UP | IN_DOWN)) {
+        *item = NextItem(*item, bits & IN_UP ? -1 : 1);
+        return bits & ~(IN_UP | IN_DOWN | IN_GAS | IN_ENTER);
+    }
+    if (*item == ITEM_MOD && (bits & IN_ENTER)) {
+        g_page = 1;
+        g_row = 0;
+        return 0;
+    }
+    return bits;
+}
+
+/* In place of the call of the game's input reader. */
+static unsigned int __cdecl ReadInput(int *a, int *b)
+{
+    unsigned int bits = ((unsigned int (__cdecl *)(int *, int *))(g_base + RVA_INPUT))(a, b);
+    bits = MenuInput(bits);
+    *(volatile unsigned int *)(g_base + RVA_INPUT_BITS) = bits;
+    return bits;
+}
+
+static void Text(const char *s, int x, int y)
+{
+    ((void (__cdecl *)(const char *, int, int))(g_base + RVA_TEXT))(s, x, y);
+}
+
+static void TextSize(int size)
+{
+    ((void (__cdecl *)(int))(g_base + RVA_TEXT_SIZE))(size);
+}
+
+static const char *String(int number)
+{
+    return ((const char *(__cdecl *)(int))(g_base + RVA_STRING))(number);
+}
+
+/* The game's colour prefix for an item or the highlighted one. */
+static const char *Color(int chosen)
+{
+    return (const char *)(g_base + (chosen ? RVA_COLOR_CHOSEN : RVA_COLOR_ITEM));
+}
+
+/* A line of the mod's page, smaller if it would not fit across the picture. Its font has capitals only and no
+ * parentheses, so " - DEFAULT" marks a value that is the default. */
+static void Line(const char *s, int x, int y, int size)
+{
+    int (__cdecl *width)(const char *, int) = (int (__cdecl *)(const char *, int))(g_base + RVA_TEXT_WIDTH);
+    while (size > 10 && width(s, size) > 304)
+        size--;
+    TextSize(size);
+    Text(s, x, y);
+}
+
+static void OptionText(int row, char *out, int size)
+{
+    const char *d = " - DEFAULT", *name, *color = Color(row == g_row);
+    char value[48];
+    int ok = 1, def = 0;
+    switch (row) {
+    case O_FPS:
+        name = "INTERPOLATION";
+        ok = g_draw_hooked;
+        def = g_rate == 120;
+        if (g_rate)
+            snprintf(value, sizeof value, "%d FPS", g_rate);
+        else
+            strcpy(value, "30 FPS - NATIVE, NO INTERPOLATION");
+        break;
+    case O_FOV:
+        name = "FIELD OF VIEW";
+        ok = g_room;
+        def = !(g_fov > 0.0f);
+        snprintf(value, sizeof value, "%d", g_fov > 0.0f ? (int)lroundf(g_fov) : FovDefault());
+        break;
+    case O_DISTANCE:
+        name = "DRAW DISTANCE";
+        ok = g_distance_ok;
+        def = g_distance == DEFAULT_DISTANCE;
+        snprintf(value, sizeof value, "%gX", g_distance);
+        break;
+    case O_HUD:
+        name = "HUD";
+        ok = g_room;
+        def = g_hud_43;
+        strcpy(value, g_hud_43 ? "4:3" : "STRETCHED");
+        break;
+    case O_MUSIC:
+        name = "MUSIC FROM FILES";
+        ok = g_mci != NULL;                     /* not without all the track files */
+        def = g_music_files;
+        strcpy(value, g_music_files ? "ON" : "OFF");
+        break;
+    case O_VSYNC:
+        name = "VSYNC";
+        ok = g_vsync_ok;
+        def = !g_vsync;
+        strcpy(value, g_vsync ? "ON" : "OFF");
+        break;
+    default:
+        snprintf(out, size, "%sBACK", color);
+        return;
+    }
+    snprintf(out, size, "%s%s: %s%s", color, name, ok ? value : "-", ok && def ? d : "");
+}
+
+/* In place of the game's drawing of the pause menu; view: x, y, width, height of the picture. */
+static void __cdecl __attribute__((used)) PauseDraw(const int *view)
+{
+    int x = view[0] + (view[2] >> 1), h = Global(RVA_VIEW_HEIGHT), item = Global(RVA_PAUSE_ITEM), i;
+    /* the game's places, 10 up to make room for the seventh item */
+    int title = h * 5 / 16 - 10, y = h * 5 / 11 - 10;
+    char text[96];
+    ((void (__cdecl *)(void))(g_base + RVA_TEXT_PLAIN))();
+    ((void (__cdecl *)(void))(g_base + RVA_TEXT_CENTRE))();
+    if (g_page) {
+        snprintf(text, sizeof text, "%sBOSS RALLY TWEAKS", Color(1));
+        Line(text, x, title, 0x28);               /* the sizes of the game's own pause menu */
+        for (i = 0; i < O_N; i++) {
+            OptionText(i, text, sizeof text);
+            Line(text, x, y + i * 20, 0x14);
+        }
+        return;
+    }
+    TextSize(0x28);
+    Text(String(0xF5), x, title);
+    TextSize(0x14);
+    Text(String(item == 0 ? 0xFB : 0xFC), x, y);
+    if (!Global(RVA_NETWORK))
+        Text(String(item == 1 ? 0xFF : 0x100), x, y + 20);
+    snprintf(text, sizeof text, String(0x101), Color(item == 2), Global(RVA_MUSIC_LEVEL));
+    Text(text, x, y + 40);
+    snprintf(text, sizeof text, String(0x102), Color(item == 3), Global(RVA_SFX_LEVEL));
+    Text(text, x, y + 60);
+    snprintf(text, sizeof text, "%sBoss Rally Tweaks", Color(item == ITEM_MOD));
+    Text(text, x, y + 80);
+    if (!Global(RVA_RACE_MODE))
+        Text(String(item == 4 ? 0x103 : 0x104), x, y + 100);
+    else
+        Text(String(item == 4 ? 0x105 : 0x106), x, y + 100);
+    Text(String(item == 5 ? 0x107 : 0x108), x, y + 120);
+}
+
+static unsigned int __attribute__((used)) g_pause_after;
+
+/* The game has the race state in eax and the view in ebp. */
+__asm__(".text\n"
+        ".globl _PauseStub\n"
+        "_PauseStub:\n"
+        "    testl %eax, %eax\n"
+        "    jz 1f\n"
+        "    pushal\n"
+        "    pushl %ebp\n"
+        "    call _PauseDraw\n"
+        "    addl $4, %esp\n"
+        "    popal\n"
+        "1:  jmp *_g_pause_after\n");
+void PauseStub(void);
+
+/* 1 if "mov reg, [address]" (opcode of n bytes) at "rva" reads the game's variable at "variable". */
+static int Reads(unsigned int rva, const char *opcode, int n, unsigned int variable)
+{
+    unsigned int address = (unsigned int)(UINT_PTR)(g_base + variable);
+    return !memcmp(g_base + rva, opcode, n) && !memcmp(g_base + rva + n, &address, 4);
+}
+
+static void PatchMenu(void)
+{
+    static const unsigned int input[] = {CALL_INPUT};
+    static const struct { unsigned int at, to; } calls[] = {
+        {0x12D52, RVA_TEXT_PLAIN}, {0x12D57, RVA_TEXT_CENTRE}, {0x12D5E, RVA_TEXT_SIZE},
+        {0x12D7E, RVA_STRING}, {0x12D87, RVA_TEXT}, {0x12F0D, RVA_TEXT},
+    };
+    unsigned char *draw = g_base + RVA_PAUSE_DRAW;
+    unsigned char jump[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+    int rel = (int)((const unsigned char *)PauseStub - (draw + 5));
+    unsigned int i;
+    for (i = 0; i < COUNT(calls); i++)
+        if (!Calls(calls[i].at, calls[i].to)) {
+            Log("Menu: RVA %05X is not the expected call, no menu entry", calls[i].at);
+            return;
+        }
+    /* test eax, eax; je RVA_PAUSE_AFTER */
+    if (memcmp(draw, "\x85\xC0\x0F\x84\xDA\x01\x00\x00", 8) || !AllCall(input, 1, RVA_INPUT) ||
+        memcmp(g_base + RVA_PAUSE_SWITCH, "\x83\xFA\x05\x0F\x87", 5) ||
+        !Reads(RVA_PAUSE_FLAG_AT, "\x8B\x15", 2, RVA_PAUSE_FLAG) || !Reads(RVA_ITEM_AT, "\xA1", 1, RVA_PAUSE_ITEM) ||
+        !Reads(RVA_TEXT_WIDTH, "\xA1", 1, 0x6ED674u)) {
+        Log("Menu: code not as expected, no menu entry");
+        return;
+    }
+    g_pause_after = (unsigned int)(UINT_PTR)(g_base + RVA_PAUSE_AFTER);
+    memcpy(jump + 1, &rel, 4);
+    if (!Write(draw, jump, sizeof jump)) {
+        Log("Menu: could not be written, no menu entry");
+        return;
+    }
+    Hook(input, 1, (const void *)ReadInput);
+    Log("Menu: BOSS RALLY TWEAKS in the pause menu");
+}
+
 static void Patch(const char *when)
 {
     static int done;
@@ -1612,6 +1991,7 @@ static void Patch(const char *when)
     PatchWide();
     PatchDistance();
     PatchMusic();
+    PatchMenu();
 }
 
 /* ---- waiting for BRGlide.dll ---- */
@@ -1670,8 +2050,6 @@ static int Wanted(const char *key, const char *fallback, const char *word)
 
 /* ---- the settings that change while the game runs ---- */
 
-static const int g_rates[] = {60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
-
 /* INI FrameRate: native, off or 30 and below = 0; other numbers go to the nearest rate of the list. */
 static void ReadRate(void)
 {
@@ -1704,11 +2082,53 @@ static void ReadRate(void)
         Log("Frame rate: native, 30 frames per second, no interpolation (FrameRate = %s)", value);
 }
 
+/* INI FieldOfView: degrees across, 30 to 150; auto or 0 = the screen's own view. */
+static void ReadFov(void)
+{
+    static char told[32] = "\n";
+    char value[32];
+    double degrees;
+    GetPrivateProfileStringA(SECTION, "FieldOfView", "auto", value, sizeof value, g_ini);
+    degrees = strtod(value, NULL);
+    g_fov = !(degrees > 0.0) ? 0.0f : (float)(degrees < 30.0 ? 30.0 : degrees > 150.0 ? 150.0 : degrees);
+    if (!strcmp(value, told))
+        return;
+    strcpy(told, value);
+    if (g_fov > 0.0f)
+        Log("Field of view: %.0f degrees across", g_fov);
+    else
+        Log("Field of view: auto");
+}
+
+/* INI DrawDistance: times the game's 400 units, 1 (the game's) to 7.25 (the whole track). */
+static float ReadDistance(void)
+{
+    static char told[32] = "\n";
+    char value[32];
+    double factor;
+    GetPrivateProfileStringA(SECTION, "DrawDistance", "", value, sizeof value, g_ini);
+    factor = value[0] ? strtod(value, NULL) : DEFAULT_DISTANCE;
+    if (strcmp(value, told)) {
+        strcpy(told, value);
+        if (!(factor >= 1.0 && factor <= ALL_FACTOR))
+            Log("DrawDistance = %s: a number from 1 to %.2f is expected, %s used", value, ALL_FACTOR,
+                factor > ALL_FACTOR ? "7.25" : "1");
+        else
+            Log("Draw distance: x%.2f asked for (the game's is 400 units)", factor);
+    }
+    return (float)(!(factor >= 1.0) ? 1.0 : factor > ALL_FACTOR ? ALL_FACTOR : factor);
+}
+
 /* The INI's values that can change while running; on the game's thread, between frames. */
 static void ApplyIni(void)
 {
     int vsync = Wanted("VSync", "off", "on"), files;
+    float distance = ReadDistance();
     ReadRate();
+    ReadFov();
+    g_hud_43 = !Wanted("Hud", "4:3", "stretch");
+    if (distance != g_distance)
+        SetDistance(distance);
     if (vsync != g_vsync) {
         g_vsync = vsync;
         PatchVSync();
@@ -1758,26 +2178,12 @@ static void CheckDgVoodooCap(void)
 
 static void ReadIni(void)
 {
-    char value[32];
-    double degrees;
     g_vsync = Wanted("VSync", "off", "on");
     ReadRate();
     CheckDgVoodooCap();
     g_hud_43 = !Wanted("Hud", "4:3", "stretch");
-    GetPrivateProfileStringA(SECTION, "FieldOfView", "auto", value, sizeof value, g_ini);
-    degrees = strtod(value, NULL);
-    if (degrees > 0.0) {
-        g_fov = (float)(degrees < 30.0 ? 30.0 : degrees > 150.0 ? 150.0 : degrees);
-        Log("Field of view: %.0f degrees across", g_fov);
-    }
-    /* DrawDistance: times the game's 400 units, 1 (the game's) to 7.25 (the whole track) */
-    GetPrivateProfileStringA(SECTION, "DrawDistance", "", value, sizeof value, g_ini);
-    degrees = value[0] ? strtod(value, NULL) : DEFAULT_DISTANCE;
-    if (degrees < 1.0 || degrees > ALL_FACTOR)
-        Log("DrawDistance = %s: a number from 1 to %.2f is expected, %s used", value, ALL_FACTOR,
-            degrees < 1.0 ? "1" : "7.25");
-    g_distance = (float)(degrees < 1.0 ? 1.0 : degrees > ALL_FACTOR ? ALL_FACTOR : degrees);
-    Log("Draw distance: x%.2f, %.0f units (the game's is 400)", g_distance, g_distance * 400.0f);
+    ReadFov();
+    g_distance = ReadDistance();
     g_shape = ScreenShape();
 }
 
@@ -1785,8 +2191,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
-        char *s;
+        char *s, exe[MAX_PATH];
         DisableThreadLibraryCalls(inst);
+        /* The ASI loader loads the mod into every process of the game: only BRally.exe runs the game (BossRally.exe
+         * plays the intro video and starts it). Elsewhere the mod does nothing, not even its log. */
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        s = strrchr(exe, '\\');
+        if (lstrcmpiA(s ? s + 1 : exe, "BRally.exe"))
+            return TRUE;
         GetModuleFileNameA(inst, g_ini, sizeof g_ini - 4);
         s = strrchr(g_ini, '.'); if (s) strcpy(s, ".ini");
         strcpy(g_logpath, g_ini); s = strrchr(g_logpath, '.'); if (s) strcpy(s, ".log");
