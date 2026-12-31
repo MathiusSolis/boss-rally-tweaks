@@ -10,15 +10,24 @@
  *   so the list of visible cells and the matrix pool are moved into bigger ones of ours.
  * - Draw distance: the game's far plane (400 units) culls the track and clips the projection; it can be moved up to
  *   the whole track, with a bigger display list of ours for the extra objects.
+ * - Music (INI MusicFiles): the CD's audio tracks 2 to 13 played from Music\TrackNN.ogg next to the mod
+ *   (tools/extract-music.sh), without the disc. See "music" below.
+ *
+ * Credits. src/stb_vorbis.c is Sean Barrett's Ogg Vorbis decoder (https://github.com/nothings/stb), public domain or
+ * MIT: the license is at the end of that file.
  */
 #include <windows.h>
+#include <mmsystem.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define STB_VORBIS_HEADER_ONLY
+#define STB_VORBIS_NO_PUSHDATA_API
+#include "stb_vorbis.c"
 
-#define VERSION "0.2.1"
+#define VERSION "0.3.0"
 #define SECTION "BossRallyTweaks"
 
 /* BRGlide.dll, RVAs */
@@ -556,6 +565,8 @@ static void WINAPI Clear(unsigned int color, unsigned int alpha, unsigned int de
     g_clear(color, alpha, depth);
 }
 
+static void MusicFrame(void);   /* see music */
+
 /* Black out the sides for the next frame: screens that only draw their 4:3 would keep old pictures there. */
 static void WINAPI Swap(int interval)
 {
@@ -563,6 +574,7 @@ static void WINAPI Swap(int interval)
     float s = Squeeze();
     int w = ScreenW(), h = ScreenH();
     g_swap(interval);
+    MusicFrame();
     Peaks();
     DistancePeaks();
     if (w != told_w || h != told_h) {
@@ -789,6 +801,433 @@ static void PatchDistance(void)
     Log("Draw distance: far plane %.0f (%.2f times the game's)", value, g_distance);
 }
 
+/* ---- music ----
+ * The game has two ways of playing the CD (BossRally.ini PlayMusic): 2, the default, through the EAR library
+ * (earpds.dll, packed; the third-party patch for today's Windows redirects its calls), and 1, MCI "cdaudio" calls
+ * from the game's own thread. With the track files present the mod has the game use 1, and its mciSendCommandA
+ * import leads to the mod: a CD of 13 tracks played from the files, or (MusicFiles = off) winmm and the disc,
+ * switchable while the game
+ * runs. The game's commands: open "cdaudio", set the TMSF time format, status (number of tracks, current track), play
+ * from a track to the start of the last one with a notification (on which the game plays its track again), pause, stop,
+ * close. The game has no volume in this mode (0 stops the music, anything else plays it), so its volume function is
+ * hooked: 0 to 255, the game's own scale, 255 = the files' full level. A dedicated thread decodes and plays (waveOut,
+ * 4 buffers of 40 ms). */
+#define RVA_MESSAGE_LOOP  0x19730u    /* the game's main loop; it starts EAR when the music mode is 2 */
+#define CALL_MESSAGE_LOOP 0x1CD2Eu
+#define RVA_MUSIC_VOLUME  0x2D30u     /* (volume 0..255) */
+#define RVA_MUSIC_RESUME  0x2F10u     /* after the pause menu or the window coming back */
+#define RVA_MUSIC_MODE    0x7B074u    /* int, PlayMusic: 0 none, 1 MCI, 2 EAR */
+#define RVA_CD_DEVICE     0x21C770u   /* the MCI device id the game holds */
+#define RVA_CD_WINDOW     0x21C77Cu   /* the window notified when a play ends */
+#define RVA_CD_OPEN       0x21C800u   /* times the game's music was opened */
+#define RVA_CD_PLAYING    0x21C808u   /* set once the game has played a track */
+#define RVA_CD_READY      0x21C76Cu   /* the drive opened and answered: nothing is played without it */
+#define RVA_CD_FIRST      0x21C774u   /* the first and last track the game plays */
+#define RVA_CD_LAST       0x21C768u
+static const unsigned int g_volume_calls[] = {0x1AB4E, 0x1BEC2, 0x1C4D5, 0x59E12};
+static const unsigned int g_resume_calls[] = {0x1BEB6, 0x1C4C9};
+
+#define MUSIC_FIRST    2              /* the first and last audio tracks of the CD */
+#define MUSIC_LAST     13
+#define CD_DEVICE      0xCD01u        /* the emulated drive's device id */
+#define MUSIC_RATE     44100
+#define SECTOR_SAMPLES 588            /* a CD frame: 1/75 s */
+#define MUSIC_BUFFERS  4
+#define MUSIC_FRAMES   1764           /* 40 ms */
+
+typedef MCIERROR (WINAPI *MciCommand)(MCIDEVICEID, UINT, DWORD_PTR, DWORD_PTR);
+static MciCommand g_mci;              /* winmm's; not NULL: the import is hooked */
+static int g_music_files;             /* the CD is the files now (INI MusicFiles = auto) */
+static int g_resume;                  /* the next play goes on from where the pause left it */
+static int g_volume = 255;            /* as the game last set it */
+static volatile LONG g_gain = 0x10000;
+
+/* What the game's thread asks of the music thread. */
+static struct {
+    CRITICAL_SECTION lock;
+    HANDLE wake, thread;
+    unsigned int seq;                 /* one more for every play and stop */
+    int playing, paused;
+    int track, end_track, current;    /* asked for, and being played */
+    unsigned int offset;              /* samples into "track" */
+    HWND notify;                      /* told when the last track ends */
+} g_music;
+
+static void TrackPath(int track, char *path)
+{
+    char *s;
+    strcpy(path, g_ini);
+    s = strrchr(path, '\\');
+    s = s ? s + 1 : path;
+    snprintf(s, MAX_PATH - (s - path), "Music\\Track%02d.ogg", track);
+}
+
+static stb_vorbis *OpenTrack(int track, unsigned int offset)
+{
+    char path[MAX_PATH];
+    stb_vorbis *v;
+    int error = 0;
+    TrackPath(track, path);
+    v = stb_vorbis_open_filename(path, &error, NULL);
+    if (v && stb_vorbis_get_info(v).sample_rate != MUSIC_RATE) {
+        stb_vorbis_close(v);
+        v = NULL;
+    }
+    if (!v)
+        Log("Music: %s could not be opened as a 44.1 kHz Ogg Vorbis file (error %d)", path, error);
+    else if (offset)
+        stb_vorbis_seek(v, offset);
+    return v;
+}
+
+/* Decodes, sets the volume and queues. A waveOut buffer that is done, a new command and a change of pause wake it. */
+static DWORD WINAPI MusicThread(void *arg)
+{
+    static short pcm[MUSIC_BUFFERS][MUSIC_FRAMES * 2];
+    static WAVEHDR header[MUSIC_BUFFERS];
+    WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, MUSIC_RATE, MUSIC_RATE * 4, 4, 16, 0};
+    HWAVEOUT out = NULL;
+    stb_vorbis *v = NULL;
+    unsigned int seen = 0, offset = 0;
+    int track = 0, end_track = 0, active = 0, held = 0, silent = 0, i;
+    (void)arg;
+    for (;;) {
+        int start = 0, paused, queued = 0;
+        WaitForSingleObject(g_music.wake, 100);
+        EnterCriticalSection(&g_music.lock);
+        if (g_music.seq != seen) {
+            seen = g_music.seq;
+            start = 1;
+            active = g_music.playing;
+            track = g_music.track;
+            end_track = g_music.end_track;
+            offset = g_music.offset;
+        }
+        paused = g_music.paused;
+        LeaveCriticalSection(&g_music.lock);
+        if (start) {
+            if (out) {
+                waveOutReset(out);
+                waveOutRestart(out);    /* a known state; the pause is put back below */
+                held = 0;
+            }
+            if (v)
+                stb_vorbis_close(v);
+            v = NULL;
+            silent = 0;
+            if (active && !out) {
+                MMRESULT r = waveOutOpen(&out, WAVE_MAPPER, &format, (DWORD_PTR)g_music.wake, 0, CALLBACK_EVENT);
+                if (r != MMSYSERR_NOERROR) {
+                    Log("Music: no sound output (waveOutOpen: %u)", r);
+                    out = NULL;
+                }
+                for (i = 0; out && i < MUSIC_BUFFERS; i++) {
+                    header[i].lpData = (LPSTR)pcm[i];
+                    header[i].dwBufferLength = sizeof pcm[i];
+                    waveOutPrepareHeader(out, &header[i], sizeof header[i]);
+                }
+            }
+            if (active && out)
+                v = OpenTrack(track, offset);
+            silent = active && !v;      /* without output or file the drive stays "playing" */
+        }
+        if (!out)
+            continue;
+        if (paused != held) {
+            if (paused)
+                waveOutPause(out);
+            else
+                waveOutRestart(out);
+            held = paused;
+        }
+        for (i = 0; i < MUSIC_BUFFERS; i++) {
+            int got = 0, j, gain;
+            if (header[i].dwFlags & WHDR_INQUEUE) {
+                queued++;
+                continue;
+            }
+            while (v && got < MUSIC_FRAMES) {
+                int n = stb_vorbis_get_samples_short_interleaved(v, 2, pcm[i] + 2 * got, (MUSIC_FRAMES - got) * 2);
+                if (n > 0) {
+                    got += n;
+                    continue;
+                }
+                stb_vorbis_close(v);
+                v = NULL;
+                if (track < end_track) {
+                    v = OpenTrack(++track, 0);
+                    silent = !v;
+                    EnterCriticalSection(&g_music.lock);
+                    if (g_music.seq == seen)
+                        g_music.current = track;
+                    LeaveCriticalSection(&g_music.lock);
+                }
+            }
+            if (!got)
+                continue;
+            gain = g_gain;
+            for (j = 0; j < got * 2; j++)
+                pcm[i][j] = (short)((pcm[i][j] * gain) >> 16);
+            header[i].dwBufferLength = got * 4;
+            if (waveOutWrite(out, &header[i], sizeof header[i]) == MMSYSERR_NOERROR)
+                queued++;
+        }
+        if (active && !silent && !v && !queued) {       /* the last sample has been played */
+            HWND notify = NULL;
+            active = 0;
+            EnterCriticalSection(&g_music.lock);
+            if (g_music.seq == seen) {
+                g_music.playing = 0;
+                notify = g_music.notify;
+            }
+            LeaveCriticalSection(&g_music.lock);
+            if (notify)
+                PostMessageA(notify, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, CD_DEVICE);
+        }
+    }
+    return 0;
+}
+
+static void MusicCommand(int playing, int track, unsigned int offset, int end_track, HWND notify)
+{
+    EnterCriticalSection(&g_music.lock);
+    g_music.seq++;
+    g_music.playing = playing;
+    g_music.paused = 0;
+    g_music.track = g_music.current = track;
+    g_music.offset = offset;
+    g_music.end_track = end_track;
+    g_music.notify = notify;
+    LeaveCriticalSection(&g_music.lock);
+    if (playing && !g_music.thread) {    /* not in DllMain: under Wine a new thread starts under the loader lock */
+        g_music.thread = CreateThread(NULL, 0, MusicThread, NULL, 0, NULL);
+        if (g_music.thread)
+            SetThreadPriority(g_music.thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    SetEvent(g_music.wake);
+}
+
+static void MusicPause(int paused)
+{
+    EnterCriticalSection(&g_music.lock);
+    g_music.paused = paused;
+    LeaveCriticalSection(&g_music.lock);
+    SetEvent(g_music.wake);
+}
+
+/* The emulated drive. */
+static MCIERROR CdCommand(UINT msg, DWORD_PTR flags, DWORD_PTR param)
+{
+    switch (msg) {
+    case MCI_SET:
+        return 0;                    /* the time format: TMSF, the only one the game asks for */
+    case MCI_CLOSE:
+    case MCI_STOP:
+        MusicCommand(0, 0, 0, 0, NULL);
+        return 0;
+    case MCI_PAUSE:
+        g_resume = 0;
+        MusicPause(1);
+        return 0;
+    case MCI_PLAY: {
+        const MCI_PLAY_PARMS *p = (const MCI_PLAY_PARMS *)param;
+        int track, end = MUSIC_LAST, resume = g_resume;
+        HWND notify;
+        g_resume = 0;
+        if (!p || !(flags & MCI_FROM))
+            return MCIERR_MISSING_PARAMETER;
+        track = MCI_TMSF_TRACK(p->dwFrom);
+        /* The game plays "to" the start of the last track, which would leave that one out (and be empty when it is
+         * the one selected, as at some race starts): the last track is played to its end. */
+        if ((flags & MCI_TO) && MCI_TMSF_TRACK(p->dwTo) < MUSIC_LAST)
+            end = MCI_TMSF_TRACK(p->dwTo) - 1;
+        if (track < MUSIC_FIRST || track > MUSIC_LAST)
+            return MCIERR_OUTOFRANGE;
+        if (end < track)
+            end = track;
+        notify = flags & MCI_NOTIFY ? (HWND)p->dwCallback : NULL;
+        if (resume && g_music.paused && g_music.playing && g_music.track == track) {
+            MusicPause(0);
+            return 0;
+        }
+        MusicCommand(1, track, ((MCI_TMSF_MINUTE(p->dwFrom) * 60u + MCI_TMSF_SECOND(p->dwFrom)) * 75u +
+                     MCI_TMSF_FRAME(p->dwFrom)) * SECTOR_SAMPLES, end, notify);
+        return 0;
+    }
+    case MCI_STATUS: {
+        MCI_STATUS_PARMS *p = (MCI_STATUS_PARMS *)param;
+        if (!p || !(flags & MCI_STATUS_ITEM))
+            return MCIERR_MISSING_PARAMETER;
+        switch (p->dwItem) {
+        case MCI_STATUS_MEDIA_PRESENT:    p->dwReturn = TRUE; return 0;
+        case MCI_STATUS_NUMBER_OF_TRACKS: p->dwReturn = MUSIC_LAST; return 0;
+        case MCI_STATUS_CURRENT_TRACK:
+            p->dwReturn = g_music.current ? g_music.current : MUSIC_FIRST;
+            return 0;
+        case MCI_STATUS_MODE:
+            p->dwReturn = !g_music.playing ? MCI_MODE_STOP : g_music.paused ? MCI_MODE_PAUSE : MCI_MODE_PLAY;
+            return 0;
+        }
+        break;
+    }
+    }
+    Log("Music: MCI command %04X (flags %X) not emulated", msg, (unsigned int)flags);
+    return MCIERR_UNSUPPORTED_FUNCTION;
+}
+
+/* In place of BRGlide.dll's mciSendCommandA. */
+static MCIERROR WINAPI MusicMci(MCIDEVICEID device, UINT msg, DWORD_PTR flags, DWORD_PTR param)
+{
+    if (g_music_files && msg == MCI_OPEN && param && (flags & MCI_OPEN_TYPE) && !(flags & MCI_OPEN_TYPE_ID)) {
+        MCI_OPEN_PARMSA *p = (MCI_OPEN_PARMSA *)param;
+        if (p->lpstrDeviceType && !_stricmp(p->lpstrDeviceType, "cdaudio")) {
+            p->wDeviceID = CD_DEVICE;
+            return 0;
+        }
+    }
+    return device == CD_DEVICE ? CdCommand(msg, flags, param) : g_mci(device, msg, flags, param);
+}
+
+static void GameVolume(int volume)
+{
+    /* The files take the level; the game is told "on", or it would stop the track at 0. The disc only has on/off. */
+    ((void (__cdecl *)(int))(g_base + RVA_MUSIC_VOLUME))(g_music_files ? 1 : volume);
+}
+
+static void __cdecl MusicVolume(int volume)
+{
+    g_volume = volume & 0xFF;
+    g_gain = (g_volume * 0x10000) / 255;
+    GameVolume(g_volume);
+}
+
+static void __cdecl MusicResume(void)
+{
+    g_resume = 1;
+    ((void (__cdecl *)(void))(g_base + RVA_MUSIC_RESUME))();
+}
+
+/* Before the main loop: BossRally.ini has been read, EAR not yet started. */
+static void __cdecl MessageLoop(void)
+{
+    volatile int *mode = (volatile int *)(g_base + RVA_MUSIC_MODE);
+    if (*mode == 0)
+        Log("Music: off in BossRally.ini (PlayMusic=0)");
+    else {
+        Log("Music: the game's PlayMusic=%d, MCI (1) used", *mode);
+        *mode = 1;
+    }
+    ((void (__cdecl *)(void))(g_base + RVA_MESSAGE_LOOP))();
+}
+
+/* INI MusicFiles: auto (the files) or off (the disc). */
+static int WantFiles(void)
+{
+    char value[32];
+    GetPrivateProfileStringA(SECTION, "MusicFiles", "auto", value, sizeof value, g_ini);
+    return _strnicmp(value, "off", 3) != 0;
+}
+
+/* MusicFiles changed while the game runs: stop one drive, give the game the other's id, and have it play its track
+ * again, as it does when a play ends. While paused it ignores that, and plays the track when it resumes. */
+static void MusicSwitch(int files)
+{
+    volatile MCIDEVICEID *device = (volatile MCIDEVICEID *)(g_base + RVA_CD_DEVICE);
+    MCI_GENERIC_PARMS generic = {0};
+    g_music_files = files;
+    if (*(volatile int *)(g_base + RVA_CD_OPEN) <= 0 || *(volatile int *)(g_base + RVA_MUSIC_MODE) != 1)
+        return;
+    if (files) {
+        g_mci(*device, MCI_STOP, 0, (DWORD_PTR)&generic);
+        g_mci(*device, MCI_CLOSE, 0, (DWORD_PTR)&generic);
+        *device = CD_DEVICE;
+    } else {
+        MCI_OPEN_PARMSA open = {0};
+        MCI_SET_PARMS set = {0};
+        MCIERROR error;
+        MusicCommand(0, 0, 0, 0, NULL);
+        open.lpstrDeviceType = "cdaudio";
+        error = g_mci(0, MCI_OPEN, MCI_OPEN_TYPE, (DWORD_PTR)&open);
+        if (error) {
+            Log("Music: the CD drive could not be opened (MCI error %u)", (unsigned int)error);
+            *device = 0;             /* no drive: the game's commands fail, as without a disc */
+            return;
+        }
+        set.dwTimeFormat = MCI_FORMAT_TMSF;
+        g_mci(open.wDeviceID, MCI_SET, MCI_SET_TIME_FORMAT, (DWORD_PTR)&set);
+        *device = open.wDeviceID;
+    }
+    /* what the game's own open leaves unset when the disc's drive did not answer */
+    *(volatile int *)(g_base + RVA_CD_READY) = 1;
+    *(volatile int *)(g_base + RVA_CD_FIRST) = MUSIC_FIRST;
+    *(volatile int *)(g_base + RVA_CD_LAST) = MUSIC_LAST;
+    GameVolume(g_volume);
+    if ((files || g_volume) && *(volatile int *)(g_base + RVA_CD_PLAYING))
+        PostMessageA(*(HWND *)(g_base + RVA_CD_WINDOW), MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, *device);
+}
+
+/* Once per frame, on the game's thread: the INI is looked at once a second. */
+static void MusicFrame(void)
+{
+    static DWORD last;
+    static FILETIME written;
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    DWORD now = GetTickCount();
+    int files;
+    if (!g_mci || now - last < 1000)
+        return;
+    last = now;
+    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &data) ||
+        !CompareFileTime(&data.ftLastWriteTime, &written))
+        return;
+    written = data.ftLastWriteTime;
+    files = WantFiles();
+    if (files != g_music_files) {
+        Log("Music: %s from now on", files ? "the files" : "the disc");
+        MusicSwitch(files);
+    }
+}
+
+static void PatchMusic(void)
+{
+    static const unsigned int loop[] = {CALL_MESSAGE_LOOP};
+    void **slot = Import(g_base, "WINMM.dll", "mciSendCommandA");
+    char path[MAX_PATH], name[MAX_PATH] = "";
+    HMODULE owner = NULL;
+    DWORD old;
+    int i;
+    for (i = MUSIC_FIRST; i <= MUSIC_LAST; i++) {
+        TrackPath(i, path);
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            Log("Music: %s is not there, the game's music left as it is", path);
+            return;
+        }
+    }
+    /* winmm's own function (the ASI loader's winmm.dll or the system's) */
+    if (slot && *slot && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)*slot, &owner))
+        GetModuleFileNameA(owner, name, sizeof name - 1);
+    _strlwr(name);
+    if (!strstr(name, "winmm") || !AllCall(loop, 1, RVA_MESSAGE_LOOP) ||
+        !AllCall(g_volume_calls, COUNT(g_volume_calls), RVA_MUSIC_VOLUME) ||
+        !AllCall(g_resume_calls, COUNT(g_resume_calls), RVA_MUSIC_RESUME)) {
+        Log("Music: code not as expected, left as it is");
+        return;
+    }
+    InitializeCriticalSection(&g_music.lock);
+    g_music.wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!g_music.wake || !VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old))
+        return;
+    g_mci = (MciCommand)*slot;
+    *slot = (void *)MusicMci;
+    VirtualProtect(slot, sizeof *slot, old, &old);
+    g_music_files = WantFiles();
+    Hook(loop, 1, (const void *)MessageLoop);
+    Hook(g_volume_calls, COUNT(g_volume_calls), (const void *)MusicVolume);
+    Hook(g_resume_calls, COUNT(g_resume_calls), (const void *)MusicResume);
+    Log("Music: %s", g_music_files ? "from the files in Music" : "from the disc (MusicFiles = off)");
+}
+
 static void Patch(const char *when)
 {
     static int done;
@@ -800,6 +1239,7 @@ static void Patch(const char *when)
     PatchVSync();
     PatchWide();
     PatchDistance();
+    PatchMusic();
 }
 
 /* ---- waiting for BRGlide.dll ---- */

@@ -160,3 +160,52 @@ only serve near objects, cars and skid marks.
 `DrawDistance`: a multiple of the game's far plane, from 1 (400 units, nothing patched) to 7.25 (2900, the grid's
 diagonal); 3 (1200) by default. The log gives the track's objects and the peaks of commands, listed objects, cells and
 matrices.
+
+## Music (0.3.0)
+
+The CD is mixed mode: track 1 data, tracks 2-13 audio (12 tracks, about 46 minutes).
+
+### The game's two music paths (`BossRally.ini`, `PlayMusic`, variable 0x1007B074, default 2)
+
+| What | VA |
+|---|---|
+| Open / close / play track / pause / resume / volume / current track | 0x100028E0, 0x10003030, 0x10002AF0, 0x10002EB0, 0x10002F10, 0x10002D30, 0x10002C50 |
+| `PlayMusic=2`: EAR "Interactive Around-Sound", loaded with LoadLibrary (`earias.dll`, else `earpds.dll`) | 0x10017910, 0x10017E30 (from the main loop, 0x10019763) |
+| `PlayMusic=1`: MCI `cdaudio` from `BRGlide.dll`'s own thread (slot `mciSendCommandA`) | 0x10002980, 0x10002870 |
+| Main loop, called once after the INI is read | call 0x1001CD2E -> 0x10019730 |
+| MM_MCINOTIFY (success, device id matches, not paused): play the current track again | 0x10019618 - 0x10019647 |
+| Device id, window, open count, current / first / last track, playing flag | 0x1021C770, C77C, C800, C804 / C774 / C768, C808 |
+| Volume: table of 10 steps, 0 to 255 (255 = the game's loudest) | 0x100AD770 |
+
+In MCI mode the game sends: open `"cdaudio"` (MCI_OPEN_TYPE), set TMSF, status number of tracks and current track,
+play from the selected track to the start of the last one with MCI_NOTIFY, pause, stop, close. Resume plays the track
+again from its start; volume only stops (0) or restarts.
+
+`earpds.dll` is installed by the game's `iasinst.exe` in the prefix's `windows/syswow64` (not in the game folder). Its
+code is packed and carries a notice against reverse engineering: it was not unpacked. Its import table (in clear) names
+`mciSendCommandA`, the `mixer*` functions (it sets the CD volume through the mixer), `mmio*` and `time*`.
+
+### The third-party "AudioCD" patch
+
+- Its `earpds.dll` is the installed one with 19 bytes changed: the import of `WINMM.dll` becomes `_INMM.dll`, with the
+  imported names starting with `_`.
+- Its `_inmm.dll` plays no files: every function forwards to winmm (logging errors). Only `mciSendCommandA` does more:
+  MCI_OPEN gets MCI_OPEN_SHAREABLE, and a command that fails with error 0x12F is retried after opening the CD drive
+  again in the calling thread (an MCI device belongs to the thread that opened it on NT). The disc is still needed.
+
+### What the mod does instead
+
+`earpds.dll` is not touched. With `Music\Track02.ogg` to `Track13.ogg` present, the mod sets `PlayMusic=1` in memory
+before the main loop (so EAR is never loaded and every music call is in `BRGlide.dll`, on one thread) and points
+`BRGlide.dll`'s `mciSendCommandA` at its own CD drive: stb_vorbis + waveOut on a music thread.
+
+- The last track is played to its end (the game asks up to its start, which leaves it out, and nothing at all when
+  track 13 is the one picked).
+- The volume function is hooked: the files' level is value / 255, so the game's maximum is the files' full level.
+- The resume function is hooked, so that after a pause the track goes on from the same place.
+- `MusicFiles` switches live (INI polled once a second from the buffer swap): the drive being left is stopped, the game
+  is given the other's device id and a MM_MCINOTIFY, so it plays its current track on it. `off` uses the disc through
+  MCI, the game's own `PlayMusic=1` (volume only on/off), not EAR.
+- Without all twelve files nothing is patched.
+
+Not tested in the game yet.
