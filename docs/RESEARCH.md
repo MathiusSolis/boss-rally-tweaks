@@ -31,18 +31,40 @@ asks Glide for. Tested live (2026-12-30): with vertical sync off and dgVoodoo's 
 | Game and race clock: +33/33/34 ms per logic step | 0x1006E360 / 0x1006E3B0 / 0x1006E350 |
 | Measured time per step, in seconds | 0x1002E186 -> 0x106E9D8C |
 
-- `BossRally.ini` reads `Interpolate=0|1` (at 0x100082CD, variable 0x100A5EAC, 1 by default). With 0 the game is
-  drawn at the logic's 30 fps.
+- `BossRally.ini` reads `Interpolate=0|1` (at 0x100082CD, variable 0x100A5EAC, 1 by default; the only other reference is
+  the test at 0x1001336C). With 0 every draw shows the newest state (t = 1) and always counts as drawn, so the wait
+  loop redraws the same picture until the next step is due (30 different pictures a second; from the code).
 - No interpolation when the camera jumps more than 10 units between two states (100 = squared distance), or when the
   logic is late.
 - `grSstWinOpen` always asks for GR_REFRESH_60Hz (argument 0). Its pushes for the resolutions are at VA 0x1001DE03,
   DE23, DE43, DE63, DE83, DEA3, DEC3, DEE3, DF03, DF20, DF3D, DF5A and DF77 (smaller resolutions not listed).
 - Built-in `%6.2f FPS` counter (0x10011EA0): flag 0x10B73538, toggled with the F key in a race (0x10070B9E).
 
+## Frame pacing by the mod (0.4.0, not tested in the game yet)
+
+INI `FrameRate`: `native` or 60 to 360 (list), applied live. dgVoodoo's `FPSLimit` must be 0.
+
+- **Hook**: `BRGlide.dll`'s `grBufferSwap` import. Every present goes through it: the present function 0x1001DD50 is
+  called through the pointer at 0x106B7AB8 (end of the scene at 0x10023C1D, loading screen 0x1006CD06 / CD5E, and
+  0x10041DBE).
+- **Limiter** (before the swap): an even schedule on QueryPerformanceCounter, `next += 1/rate`, waiting with Sleep(1)
+  (timeBeginPeriod(1)) and a spin for the last 2 ms. Less than a frame late: no wait, schedule kept (no drift, no
+  burst). More than a frame late (loading, stall): new schedule from now.
+- **Interpolation**: the draw (0x100131E0) takes t from the clock at its start, which is right after the previous
+  swap, so evenly spaced swaps give evenly spaced pictures.
+- **Logic**: untouched. Its target (0x105BCAF0) advances by 33, 33, 34 ms, so a step started late (at most about one
+  frame, while the mod waits) does not drift. The forced draw after 4 steps or 333 ms is not reached by these waits.
+- **Native**: the variable is 0 and the wait loop's draw call (0x1001C624) is hooked: each step is drawn once, then the
+  mod waits on the game's clock (0x1006E280) until the next step is due and returns "drawn". The presents follow the
+  logic's own schedule, with no second clock to beat against it; the swap limiter is left at 60 for other screens.
+- The variable 0x100A5EAC is written each frame, since the game reads `BossRally.ini` after the mod is loaded.
+- The only other use of the frame time measured after the present (0x10023C23 -> 0x105D17E0) is the FPS counter.
+- With `VSync = on` the game's 60 Hz caps the rate at 60.
+
 ## Above 60 fps
 
 - Live test: `BRGlide.dll` file offset 0x1D163, `01` -> `00` (bytes at 0x1D162: `6A 01 E8 09 4C 05 00`) turns vertical
-  sync off; dgVoodoo `FPSLimit = 120` caps the rate.
+  sync off; dgVoodoo `FPSLimit = 120` caps the rate (replaced by the mod's limiter in 0.4.0).
 - Possible cosmetic side effect: sliding panels and screen wipes (0x100186E0) move once per drawn frame by the logic
   step's time, so they run faster the more frames are drawn.
 - Not reviewed yet: the menus' timing and `BRD3D.dll`.
@@ -228,7 +250,7 @@ before the main loop (so EAR is never loaded and every music call is in `BRGlide
   track 13 is the one picked). The range then repeats inside the mod.
 - The volume function is hooked: the files' level is value / 255, so the game's maximum is the files' full level.
 - The resume function is hooked, so that after a pause the track goes on from the same place.
-- `MusicFiles` switches live (INI polled once a second from the buffer swap): the drive being left is stopped, the game
+- `MusicFiles` switches live (INI polled once a second from the buffer swap, with the other live keys): the drive being left is stopped, the game
   is given the other's device id and a MM_MCINOTIFY, so it plays its current track on it. `off` uses the disc through
   MCI, the game's own `PlayMusic=1` (volume only on/off), not EAR.
 - Without all twelve files nothing is patched.

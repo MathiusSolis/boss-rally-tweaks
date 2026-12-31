@@ -3,7 +3,8 @@
  * BRally.exe loads BRGlide.dll (the whole game) with LoadLibrary and calls its export RallyMain, so this ASI patches
  * BRGlide.dll in memory once it is there (see Install). Addresses are RVAs of BRGlide.dll; details in docs/RESEARCH.md.
  *
- * - Vertical sync off: the game interpolates its 30 Hz logic itself, and vsync held it at 60.
+ * - Frame rate (INI FrameRate): the game interpolates its 30 Hz logic itself, and vsync held it at 60. Vertical sync
+ *   is turned off and the mod paces the frames to the rate asked for, or draws each logic step once (native, 30).
  * - Wide screen (Hor+): the game's picture is stretched over the screen by dgVoodoo; the 3D projection is widened by
  *   the same factor (and its vertical view kept), the culling frustum with it, and the 2D (HUD, menus) is squeezed back
  *   to its 4:3 shape in the middle of the screen. The wider view shows more of the track than the game has room for,
@@ -28,11 +29,17 @@
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
 
-#define VERSION "0.3.4"
+#define VERSION "0.4.0"
 #define SECTION "BossRallyTweaks"
 
 /* BRGlide.dll, RVAs */
 #define RVA_SWAP_PUSH     0x1DD62u    /* push 1; call grBufferSwap */
+#define RVA_DRAW          0x131E0u    /* int (force): draws one frame between the last two logic states; 0 = nothing */
+#define CALL_LOOP_DRAW    0x1C624u    /* its call in the main loop's wait for the next logic step */
+#define RVA_CLOCK         0x6E280u    /* the game's millisecond clock */
+#define RVA_STEP_DUE      0x5BCAF0u   /* when the next logic step is due, on that clock; +33, 33, 34 a step */
+#define RVA_INTERPOLATE   0xA5EACu    /* int, BossRally.ini Interpolate */
+#define RVA_INTERP_TEST   0x1336Cu    /* cmp [Interpolate], ebx */
 #define RVA_PERSPECTIVE   0x29FE0u    /* guPerspective(mtx, perspNorm, fovy, aspect, near, far, scale) */
 #define CALL_PERSPECTIVE  0x2D5F1u
 #define RVA_VEC_SCALE     0x34360u    /* (dst, vector, scale): the culling frustum's half width and height */
@@ -105,6 +112,8 @@ static unsigned char *g_base;           /* BRGlide.dll */
 static float g_shape = 4.0f / 3.0f;     /* width / height of the picture on the screen */
 static float g_fov;                     /* INI FieldOfView in degrees; 0 = auto */
 static int g_vsync, g_hud_43 = 1;
+static int g_rate = 120;                /* INI FrameRate: frames per second, 0 = native (30, no interpolation) */
+static int g_interp_ok, g_draw_hooked;  /* the game's Interpolate variable and its wait loop's draw are ours */
 static float g_distance = 1.0f;         /* INI DrawDistance, as a factor of the game's */
 static int g_room;                      /* the bigger cell list and matrix pool are in place */
 static int g_narrow;                    /* the current viewport is a small one (rear view mirror), kept 4:3 */
@@ -120,6 +129,105 @@ static void Log(const char *fmt, ...)
     va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
     fputc('\n', f);
     fclose(f);
+}
+
+/* ---- writing the INI, keeping its comments and layout (from buggy-tweaks; for the in-game menu) ---- */
+
+/* The value of "key" in [SECTION] replaced in the INI text "in" (n bytes), everything else byte for byte; a missing
+ * key is added after the section's last line. Returns the new length, -1 if it does not fit. */
+static int IniEdit(const char *in, int n, const char *key, const char *value, char *out, int cap)
+{
+    const char *const section = "[" SECTION "]";
+    int at = n >= 3 && !memcmp(in, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    int inside = 0, found = 0, after = -1, klen = (int)strlen(key), vlen = (int)strlen(value), from = 0, to = 0, len;
+    const char *nl = memchr(in, '\n', n);
+    const char *eol = !nl || (nl > in && nl[-1] == '\r') ? "\r\n" : "\n";
+    while (at < n && !found) {
+        const char *end = memchr(in + at, '\n', n - at);
+        int next = end ? (int)(end - in) + 1 : n, stop = end ? (int)(end - in) : n, i = at;
+        if (stop > at && in[stop - 1] == '\r')
+            stop--;
+        while (i < stop && (in[i] == ' ' || in[i] == '\t'))
+            i++;
+        if (i < stop && in[i] == '[') {
+            inside = stop - i >= (int)strlen(section) && !_strnicmp(in + i, section, strlen(section));
+            if (inside)
+                after = next;
+        } else if (inside && i < stop && in[i] != ';') {
+            after = next;
+            if (stop - i > klen && !_strnicmp(in + i, key, klen)) {
+                int j = i + klen;
+                while (j < stop && (in[j] == ' ' || in[j] == '\t'))
+                    j++;
+                if (j < stop && in[j] == '=') {
+                    j++;
+                    while (j < stop && (in[j] == ' ' || in[j] == '\t'))
+                        j++;
+                    from = j;
+                    to = stop;
+                    found = 1;
+                }
+            }
+        }
+        at = next;
+    }
+    if (found) {
+        int space = from == to && from > 0 && in[from - 1] == '=';     /* "Key =" with nothing after it */
+        len = from + space + vlen + (n - to);
+        if (len > cap)
+            return -1;
+        memcpy(out, in, from);
+        if (space)
+            out[from] = ' ';
+        memcpy(out + from + space, value, vlen);
+        memcpy(out + from + space + vlen, in + to, n - to);
+        return len;
+    }
+    {
+        char line[128];
+        int pos = after < 0 ? n : after;
+        int broken = pos > 0 && in[pos - 1] != '\n';
+        int l = snprintf(line, sizeof line, "%s%s%s%s = %s%s", broken ? eol : "", after < 0 ? section : "",
+                         after < 0 ? eol : "", key, value, eol);
+        if (l < 0 || l >= (int)sizeof line || n + l > cap)
+            return -1;
+        memcpy(out, in, pos);
+        memcpy(out + pos, line, l);
+        memcpy(out + pos + l, in + pos, n - pos);
+        return n + l;
+    }
+}
+
+#define INI_MAX 65536
+
+/* One key written to the INI; IniPoll then reads it back and applies it. Not called yet: for the menu. */
+static void __attribute__((unused)) IniSet(const char *key, const char *value)
+{
+    static char in[INI_MAX], out[INI_MAX + 256];
+    char tmp[MAX_PATH + 8];
+    FILE *f = fopen(g_ini, "rb");
+    int n = 0, len, ok;
+    if (f) {
+        n = (int)fread(in, 1, sizeof in, f);
+        fclose(f);
+    }
+    /* too long to be edited whole, or UTF-16: left alone */
+    if (n >= INI_MAX || (n >= 2 && (unsigned char)in[0] == 0xFF && (unsigned char)in[1] == 0xFE)) {
+        Log("INI: not written (%s = %s): too long or not an 8-bit text file", key, value);
+        return;
+    }
+    len = IniEdit(in, n, key, value, out, sizeof out);
+    snprintf(tmp, sizeof tmp, "%s.tmp", g_ini);
+    f = len < 0 ? NULL : fopen(tmp, "wb");
+    ok = f && fwrite(out, 1, len, f) == (size_t)len;
+    if (f && fclose(f))
+        ok = 0;
+    if (ok && MoveFileExA(tmp, g_ini, MOVEFILE_REPLACE_EXISTING))
+        Log("INI: %s = %s written", key, value);
+    else {
+        DeleteFileA(tmp);
+        Log("INI: %s = %s could not be written", key, value);
+    }
 }
 
 /* Screen shape (from buggy-tweaks) */
@@ -577,15 +685,106 @@ static void WINAPI Clear(unsigned int color, unsigned int alpha, unsigned int de
 }
 
 static void MusicFrame(void);   /* see music */
+static void IniPoll(void);      /* reads the INI again when it has changed */
 
-/* Black out the sides for the next frame: screens that only draw their 4:3 would keep old pictures there. */
+/* ---- frame pacing ----
+ * The game draws as many interpolated frames as it is given time for, and each takes its place between the two logic
+ * states from the clock when it is started. So an even schedule of swaps gives evenly spaced pictures. Its logic is
+ * not paced here: its own 30 Hz schedule (STEP_DUE) has no drift, and a step is at most one frame late. */
+
+typedef int (__cdecl *DrawFn)(int);
+typedef unsigned int (__cdecl *ClockFn)(void);
+
+static void TimerInit(void)
+{
+    static int done;
+    if (!done) {
+        done = 1;
+        timeBeginPeriod(1);         /* Sleep(1) is then about 1 ms */
+    }
+}
+
+/* Wait for this frame's turn at "rate" frames per second. */
+static void Pace(int rate)
+{
+    static LONGLONG freq, next;
+    static int paced;
+    LARGE_INTEGER now;
+    LONGLONG step;
+    if (!freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart;
+        TimerInit();
+    }
+    if (rate != paced) {
+        paced = rate;
+        next = 0;
+    }
+    step = freq / rate;
+    QueryPerformanceCounter(&now);
+    /* The first frame, or more than a frame late (a stall, loading, nothing drawn): a new schedule from here. Less late:
+     * no wait, and the schedule is kept, so no burst of frames follows. */
+    if (!next || now.QuadPart - next > step)
+        next = now.QuadPart;
+    else
+        while (now.QuadPart < next) {
+            if (next - now.QuadPart > freq / 500)     /* more than 2 ms to go: give the CPU away */
+                Sleep(1);
+            else
+                YieldProcessor();
+            QueryPerformanceCounter(&now);
+        }
+    next += step;
+}
+
+/* The game reads its own Interpolate from BossRally.ini after the mod is in: the mod's setting is written each frame. */
+static void SetInterpolate(void)
+{
+    if (g_interp_ok)
+        *(volatile int *)(g_base + RVA_INTERPOLATE) = g_rate != 0;
+}
+
+/* The wait loop's draw. Without interpolation the game would draw the same state over and over until the next step:
+ * native draws each step once and then waits, on the game's clock, for the next one to be due. */
+static int __cdecl LoopDraw(int force)
+{
+    static unsigned int drawn;
+    static int have;
+    unsigned int due = *(volatile unsigned int *)(g_base + RVA_STEP_DUE);
+    int result, i;
+    SetInterpolate();
+    if (!g_rate && have && due == drawn) {
+        ClockFn clock_ms = (ClockFn)(g_base + RVA_CLOCK);
+        TimerInit();
+        for (i = 0; i < 100 && (int)(due - clock_ms()) > 0; i++)
+            Sleep(1);
+        return 1;                   /* as drawn: the loop goes on to the step */
+    }
+    result = ((DrawFn)(g_base + RVA_DRAW))(force);
+    have = result != 0;
+    drawn = due;
+    return result;
+}
+
+/* Pace the frame and, with wide screen, black out the sides for the next one: screens that only draw their 4:3 would
+ * keep old pictures there. */
 static void WINAPI Swap(int interval)
 {
     static int told_w, told_h;
-    float s = Squeeze();
-    int w = ScreenW(), h = ScreenH();
+    float s;
+    int w, h;
+    IniPoll();                      /* before the wait, which absorbs it */
+    SetInterpolate();
+    /* native: the wait loop paces its frames; 60 only holds back the other screens (loading) */
+    Pace(g_rate ? g_rate : g_draw_hooked ? 60 : 30);
     g_swap(interval);
     MusicFrame();
+    if (!g_room)
+        return;
+    s = Squeeze();
+    w = ScreenW();
+    h = ScreenH();
     Peaks();
     DistancePeaks();
     if (w != told_w || h != told_h) {
@@ -698,6 +897,30 @@ static void PatchVSync(void)
         Log("VSync %s", g_vsync ? "on" : "off");
 }
 
+/* The swap (the limiter), the Interpolate variable and the wait loop's draw (native). */
+static void PatchPacing(void)
+{
+    static const unsigned int loop[] = {CALL_LOOP_DRAW};
+    void **slot = Import(g_base, "glide2x.dll", "_grBufferSwap@4");
+    unsigned int variable = (unsigned int)(UINT_PTR)(g_base + RVA_INTERPOLATE);
+    DWORD old;
+    if (!slot || !*slot || !VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &old)) {
+        Log("Frame rate: grBufferSwap not found, no frame limiter");
+        return;
+    }
+    g_swap = (SwapFn)*slot;
+    *slot = (void *)Swap;
+    VirtualProtect(slot, sizeof *slot, old, &old);
+    g_interp_ok = !memcmp(g_base + RVA_INTERP_TEST, "\x39\x1D", 2) &&
+                  !memcmp(g_base + RVA_INTERP_TEST + 2, &variable, 4);
+    if (!g_interp_ok || !AllCall(loop, 1, RVA_DRAW)) {
+        Log("Frame rate: code not as expected, the game's interpolation setting is left to it");
+        return;
+    }
+    Hook(loop, 1, (const void *)LoopDraw);
+    g_draw_hooked = 1;
+}
+
 /* The bigger cell list and matrix pool. 1, or 0 if the code is not as expected (nothing changed). */
 static int PatchRoom(void)
 {
@@ -734,7 +957,6 @@ static void PatchWide(void)
     static const struct { const char *name; void *hook; } glide[] = {
         {"_grDrawTriangle@12", (void *)Triangle}, {"_grDrawPolygonVertexList@8", (void *)Polygon_},
         {"_grClipWindow@16", (void *)ClipWindow}, {"_grBufferClear@12", (void *)Clear},
-        {"_grBufferSwap@4", (void *)Swap},
     };
     void **slot[COUNT(glide)];
     void *real[COUNT(glide)];
@@ -765,7 +987,6 @@ static void PatchWide(void)
     g_polygon = (PolygonFn)real[1];
     g_clip = (ClipFn)real[2];
     g_clear = (ClearFn)real[3];
-    g_swap = (SwapFn)real[4];
     g_cx1 = 4096;
     g_cy1 = 4096;
     g_ftol_addr = (unsigned int)(UINT_PTR)(g_base + RVA_FTOL);
@@ -1325,14 +1546,9 @@ static void MusicSwitch(int files)
         PostMessageA(*(HWND *)(g_base + RVA_CD_WINDOW), MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, *device);
 }
 
-/* Once per frame, on the game's thread: the INI is looked at once a second. */
+/* Once per frame, on the game's thread. */
 static void MusicFrame(void)
 {
-    static DWORD last;
-    static FILETIME written;
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    DWORD now = GetTickCount();
-    int files;
     if (!g_mci)
         return;
     if (g_music_files && g_music.playing && g_music.paused &&
@@ -1340,18 +1556,6 @@ static void MusicFrame(void)
         /* Back to the menus: their track from its start, as at start-up (the game itself never plays it again). */
         MusicLog("race left while paused: the menus' track %d from its start", g_menu_track ? g_menu_track : MUSIC_FIRST);
         MusicCommand(1, g_menu_track ? g_menu_track : MUSIC_FIRST, 0, MUSIC_LAST, 1);
-    }
-    if (now - last < 1000)
-        return;
-    last = now;
-    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &data) ||
-        !CompareFileTime(&data.ftLastWriteTime, &written))
-        return;
-    written = data.ftLastWriteTime;
-    files = WantFiles();
-    if (files != g_music_files) {
-        Log("Music: %s from now on", files ? "the files" : "the disc");
-        MusicSwitch(files);
     }
 }
 
@@ -1404,6 +1608,7 @@ static void Patch(const char *when)
     g_base = (unsigned char *)GetModuleHandleA("BRGlide.dll");
     Log("BRGlide.dll at %p (%s)", g_base, when);
     PatchVSync();
+    PatchPacing();
     PatchWide();
     PatchDistance();
     PatchMusic();
@@ -1463,11 +1668,101 @@ static int Wanted(const char *key, const char *fallback, const char *word)
     return !_strnicmp(value, word, strlen(word));
 }
 
+/* ---- the settings that change while the game runs ---- */
+
+static const int g_rates[] = {60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
+
+/* INI FrameRate: native, off or 30 and below = 0; other numbers go to the nearest rate of the list. */
+static void ReadRate(void)
+{
+    static char told[32] = "\n";          /* no value looks like this: the first one is logged */
+    char value[32], *end;
+    double asked;
+    unsigned int i;
+    int rate = 120, known = 1;
+    GetPrivateProfileStringA(SECTION, "FrameRate", "120", value, sizeof value, g_ini);
+    asked = strtod(value, &end);
+    if (!_strnicmp(value, "native", 6) || !_strnicmp(value, "off", 3))
+        rate = 0;
+    else if (end == value || !(asked > 0.0))
+        known = 0;
+    else if (asked < 31.0)
+        rate = 0;
+    else
+        for (rate = g_rates[0], i = 1; i < COUNT(g_rates); i++)
+            if (fabs(asked - g_rates[i]) < fabs(asked - rate))
+                rate = g_rates[i];
+    g_rate = rate;
+    if (!strcmp(value, told))
+        return;
+    strcpy(told, value);
+    if (!known)
+        Log("FrameRate = %s not understood (native, or 60 to 360): 120 used", value);
+    if (rate)
+        Log("Frame rate: %d frames per second, interpolated (FrameRate = %s)", rate, value);
+    else
+        Log("Frame rate: native, 30 frames per second, no interpolation (FrameRate = %s)", value);
+}
+
+/* The INI's values that can change while running; on the game's thread, between frames. */
+static void ApplyIni(void)
+{
+    int vsync = Wanted("VSync", "off", "on"), files;
+    ReadRate();
+    if (vsync != g_vsync) {
+        g_vsync = vsync;
+        PatchVSync();
+    }
+    if (g_mci && (files = WantFiles()) != g_music_files) {
+        Log("Music: %s from now on", files ? "the files" : "the disc");
+        MusicSwitch(files);
+    }
+}
+
+/* Once a second, from the buffer swap: ApplyIni if the file is not the one last seen. */
+static void IniPoll(void)
+{
+    static DWORD last;
+    static WIN32_FILE_ATTRIBUTE_DATA seen;
+    WIN32_FILE_ATTRIBUTE_DATA now;
+    DWORD tick = GetTickCount();
+    if (tick - last < 1000)
+        return;
+    last = tick;
+    if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &now) ||
+        (!CompareFileTime(&now.ftLastWriteTime, &seen.ftLastWriteTime) && now.nFileSizeLow == seen.nFileSizeLow))
+        return;
+    seen = now;
+    ApplyIni();
+}
+
+/* dgVoodoo's own frame cap beats the mod's limiter: said in the log. */
+static void CheckDgVoodooCap(void)
+{
+    static char conf[65536];
+    char path[MAX_PATH], value[32], *s;
+    FILE *f;
+    strcpy(path, g_ini);
+    s = strrchr(path, '\\');
+    if (!s || (size_t)(s - path) + sizeof "\\dgVoodoo.conf" > sizeof path)
+        return;
+    strcpy(s + 1, "dgVoodoo.conf");
+    f = fopen(path, "rb");
+    if (!f)
+        return;
+    conf[fread(conf, 1, sizeof conf - 1, f)] = 0;
+    fclose(f);
+    if (ConfValue(conf, "GeneralExt", "FPSLimit", value, sizeof value) && atof(value) > 0.0)
+        Log("dgVoodoo.conf has FPSLimit = %s: set it to 0, or it gets in the way of FrameRate", value);
+}
+
 static void ReadIni(void)
 {
     char value[32];
     double degrees;
     g_vsync = Wanted("VSync", "off", "on");
+    ReadRate();
+    CheckDgVoodooCap();
     g_hud_43 = !Wanted("Hud", "4:3", "stretch");
     GetPrivateProfileStringA(SECTION, "FieldOfView", "auto", value, sizeof value, g_ini);
     degrees = strtod(value, NULL);
