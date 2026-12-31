@@ -9,7 +9,8 @@
  *   to its 4:3 shape in the middle of the screen. The wider view shows more of the track than the game has room for,
  *   so the list of visible cells and the matrix pool are moved into bigger ones of ours.
  * - Draw distance: the game's far plane (400 units) culls the track and clips the projection; it can be moved up to
- *   the whole track, with a bigger display list of ours for the extra objects.
+ *   the whole track, with a bigger display list of ours for the extra objects. The culling frustum then reaches it at
+ *   the sides too, and the objects a piece of the track hides are only hidden within the game's 400 units.
  * - Music (INI MusicFiles): the CD's audio tracks 2 to 13 played from Music\TrackNN.ogg next to the mod
  *   (tools/extract-music.sh), without the disc. See "music" below.
  *
@@ -27,7 +28,7 @@
 #define STB_VORBIS_NO_PUSHDATA_API
 #include "stb_vorbis.c"
 
-#define VERSION "0.3.0"
+#define VERSION "0.3.4"
 #define SECTION "BossRallyTweaks"
 
 /* BRGlide.dll, RVAs */
@@ -70,6 +71,14 @@ static const unsigned int g_particle_calls[] = {0x11854, 0x11887, 0x118C0, 0x118
 #define RVA_DLIST_PEAK    0x6ED6F0u   /* the most commands a frame has had */
 #define RVA_OBJECTS       0x6EED3Cu   /* objects of the loaded track */
 #define RVA_LISTED        0x35FB9Cu   /* objects of the visible cells of the last view (room for 2048) */
+#define RVA_VISIBLE       0xE320u     /* lists the visible cells, by distance, and their objects */
+#define CALL_VISIBLE      0xEB82u
+#define RVA_ZONE_TEST     0xF777u     /* object +0x48 against the hide bits of the track under the camera */
+#define RVA_ZONES         0x396EB4u   /* those bits */
+#define RVA_CELL_IDS      0x6EED40u   /* the objects of the grid's cells, one after another */
+#define RVA_CELL_OFFSETS  0x6EED44u   /* where each cell's begin (64 x 64 + 1) */
+#define NEAR_CELLS2       156         /* (400 units / 32 a cell) squared */
+#define MAX_OBJECTS       2048        /* the game's own limit */
 #define DLIST_COMMANDS    65536       /* per frame (the game has room for 12000) */
 #define FAR_GAME          400.0f
 #define DEFAULT_DISTANCE  3.0f        /* DrawDistance's default: 1200 units */
@@ -86,6 +95,8 @@ static const struct { unsigned int at, to; } g_cell_refs[] = {
 #define CELLS_END         0x35FAE9u
 
 static const unsigned int g_frame_calls[] = {0x2BF2D, 0x2BF41};
+/* The culling frustum's four far corners are pulled in to 3/4 of the far plane: push 0.75f. */
+static const unsigned int g_corner_pushes[] = {0x2D4AF, 0x2D4CB, 0x2D4E7, 0x2D503};
 
 #define COUNT(a) (sizeof(a) / sizeof(a)[0])
 
@@ -777,6 +788,85 @@ static void PatchWide(void)
     Log("Room for %d track cells and %d matrices per frame", CELLS, MATRICES);
 }
 
+/* ---- far scenery the game leaves out ----
+ * Each piece of the track hides objects (the camera's piece, +0x4A, against the object's +0x48). The lists were made
+ * for a view of 400 units; further out they leave holes. So an object is only hidden if the game would have seen it:
+ * with a visible cell within 400 units. */
+
+static unsigned char g_near[MAX_OBJECTS];   /* objects of the visible cells within 400 units */
+
+/* After the game lists the visible cells (nearest first), mark the objects of the near ones. */
+static void __cdecl Visible(int a, int b, int c)
+{
+    const unsigned short *offsets, *ids;
+    int n;
+    ((void (__cdecl *)(int, int, int))(g_base + RVA_VISIBLE))(a, b, c);
+    offsets = *(const unsigned short *volatile *)(g_base + RVA_CELL_OFFSETS);
+    ids = *(const unsigned short *volatile *)(g_base + RVA_CELL_IDS);
+    memset(g_near, 0, sizeof g_near);
+    for (n = 0; n < CELLS; n++) {
+        const unsigned char *cell = g_cells + n * 4;    /* x, y, distance squared */
+        unsigned short distance, at, count;
+        memcpy(&distance, cell + 2, 2);
+        if ((cell[0] == 0xFF && cell[1] == 0xFF) || distance > NEAR_CELLS2)
+            break;
+        if (cell[0] > 63 || cell[1] > 63)
+            continue;
+        at = offsets[cell[1] * 64 + cell[0]];
+        for (count = (unsigned short)(offsets[cell[1] * 64 + cell[0] + 1] - at); count; count--, at++)
+            if (ids[at] < MAX_OBJECTS)
+                g_near[ids[at]] = 1;
+    }
+}
+
+/* In place of the game's test of an object's hide bits. */
+static int __cdecl __attribute__((used)) Hidden(const unsigned char *object, unsigned int index)
+{
+    unsigned short bits;
+    memcpy(&bits, object + 0x48, 2);
+    return (bits & *(volatile unsigned short *)(g_base + RVA_ZONES)) && (index >= MAX_OBJECTS || g_near[index]);
+}
+
+/* The game has the object in esi, its number in edi, and jumps over it if the flags say "not zero". */
+__asm__(".text\n"
+        ".globl _ZoneTest\n"
+        "_ZoneTest:\n"
+        "    pushl %ecx\n"
+        "    pushl %edi\n"
+        "    pushl %esi\n"
+        "    call _Hidden\n"
+        "    addl $8, %esp\n"
+        "    popl %ecx\n"
+        "    testl %eax, %eax\n"
+        "    ret\n");
+void ZoneTest(void);
+
+/* 1, or 0 if the code is not as expected (nothing changed). */
+static int PatchFarScenery(void)
+{
+    static const unsigned int visible[] = {CALL_VISIBLE};
+    unsigned char *test = g_base + RVA_ZONE_TEST;
+    unsigned char code[14] = {0xE8, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    unsigned int i, address = (unsigned int)(UINT_PTR)(g_base + RVA_ZONES);
+    int rel = (int)((const unsigned char *)ZoneTest - (test + 5));
+    float corner = 1.0f;
+    /* mov eax, [zones]; mov dx, [esi + 0x48]; and edx, eax; test dx, dx; jne */
+    if (!AllCall(visible, 1, RVA_VISIBLE) || test[0] != 0xA1 || memcmp(test + 1, &address, 4) ||
+        memcmp(test + 5, "\x66\x8B\x56\x48\x23\xD0\x66\x85\xD2\x0F\x85", 11))
+        return 0;
+    for (i = 0; i < COUNT(g_corner_pushes); i++)
+        if (memcmp(g_base + g_corner_pushes[i], "\x68\x00\x00\x40\x3F", 5))
+            return 0;
+    memcpy(code + 1, &rel, 4);
+    Hook(visible, 1, (const void *)Visible);
+    if (!Write(test, code, sizeof code))
+        return 0;
+    for (i = 0; i < COUNT(g_corner_pushes); i++)
+        if (!Write(g_base + g_corner_pushes[i] + 1, &corner, 4))
+            return 0;
+    return 1;
+}
+
 /* The far plane, and room for what it brings in. Needs the bigger cell list of PatchRoom. */
 static void PatchDistance(void)
 {
@@ -799,6 +889,10 @@ static void PatchDistance(void)
         return;
     }
     Log("Draw distance: far plane %.0f (%.2f times the game's)", value, g_distance);
+    if (PatchFarScenery())
+        Log("Draw distance: full width at the far plane, hidden objects shown beyond 400 units");
+    else
+        Log("Draw distance: culling or hide test not as expected, far scenery may be missing");
 }
 
 /* ---- music ----
@@ -811,7 +905,12 @@ static void PatchDistance(void)
  * from a track to the start of the last one with a notification (on which the game plays its track again), pause, stop,
  * close. The game has no volume in this mode (0 stops the music, anything else plays it), so its volume function is
  * hooked: 0 to 255, the game's own scale, 255 = the files' full level. A dedicated thread decodes and plays (waveOut,
- * 4 buffers of 40 ms). */
+ * 4 buffers of 40 ms). A play with a notification is repeated by the thread itself, as the game would ask: the game
+ * ignores the notification while its pause state is set, which it still is after a quit to the menus.
+ *
+ * Leaving a race from the pause menu leaves the CD paused: after a quit the game never resumes it, and leaving a
+ * championship race it asks to, but with its pause state still set, so the request is dropped. The mod resumes, once
+ * a frame, whenever the race has an exit reason. */
 #define RVA_MESSAGE_LOOP  0x19730u    /* the game's main loop; it starts EAR when the music mode is 2 */
 #define CALL_MESSAGE_LOOP 0x1CD2Eu
 #define RVA_MUSIC_VOLUME  0x2D30u     /* (volume 0..255) */
@@ -824,11 +923,15 @@ static void PatchDistance(void)
 #define RVA_CD_READY      0x21C76Cu   /* the drive opened and answered: nothing is played without it */
 #define RVA_CD_FIRST      0x21C774u   /* the first and last track the game plays */
 #define RVA_CD_LAST       0x21C768u
+#define RVA_PAUSE_STATE   0x5CCB5Cu   /* race: 0 running, 1 pause menu, 2 its "quit?" question */
+#define RVA_RACE_EXIT     0x5CCB98u   /* why the race is ending, 0 = it is not: 1 = restart or leave, 2 = quit */
+#define MUSIC_LOG_LINES   300
 static const unsigned int g_volume_calls[] = {0x1AB4E, 0x1BEC2, 0x1C4D5, 0x59E12};
 static const unsigned int g_resume_calls[] = {0x1BEB6, 0x1C4C9};
 
 #define MUSIC_FIRST    2              /* the first and last audio tracks of the CD */
 #define MUSIC_LAST     13
+static int g_menu_track;            /* the track the game plays in its menus (its first play) */
 #define CD_DEVICE      0xCD01u        /* the emulated drive's device id */
 #define MUSIC_RATE     44100
 #define SECTOR_SAMPLES 588            /* a CD frame: 1/75 s */
@@ -847,11 +950,28 @@ static struct {
     CRITICAL_SECTION lock;
     HANDLE wake, thread;
     unsigned int seq;                 /* one more for every play and stop */
-    int playing, paused;
+    int playing, paused, repeat, quit;
     int track, end_track, current;    /* asked for, and being played */
     unsigned int offset;              /* samples into "track" */
-    HWND notify;                      /* told when the last track ends */
 } g_music;
+
+/* What the game asks of the CD, for the log: a line only when it differs from the last one, and not without end. */
+static void MusicLog(const char *fmt, ...)
+{
+    static char last[128];
+    static int lines;
+    char line[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (lines >= MUSIC_LOG_LINES || !strcmp(line, last))
+        return;
+    lines++;
+    strcpy(last, line);
+    Log("Music: %s [pause state %d, race exit %d]", line, *(volatile int *)(g_base + RVA_PAUSE_STATE),
+        *(volatile int *)(g_base + RVA_RACE_EXIT));
+}
 
 static void TrackPath(int track, char *path)
 {
@@ -889,18 +1009,23 @@ static DWORD WINAPI MusicThread(void *arg)
     HWAVEOUT out = NULL;
     stb_vorbis *v = NULL;
     unsigned int seen = 0, offset = 0;
-    int track = 0, end_track = 0, active = 0, held = 0, silent = 0, i;
+    int track = 0, first = 0, end_track = 0, repeat = 0, heard = 0, active = 0, held = 0, silent = 0, i;
     (void)arg;
     for (;;) {
         int start = 0, paused, queued = 0;
         WaitForSingleObject(g_music.wake, 100);
         EnterCriticalSection(&g_music.lock);
+        if (g_music.quit) {
+            LeaveCriticalSection(&g_music.lock);
+            break;
+        }
         if (g_music.seq != seen) {
             seen = g_music.seq;
             start = 1;
             active = g_music.playing;
-            track = g_music.track;
+            track = first = g_music.track;
             end_track = g_music.end_track;
+            repeat = g_music.repeat;
             offset = g_music.offset;
         }
         paused = g_music.paused;
@@ -914,7 +1039,7 @@ static DWORD WINAPI MusicThread(void *arg)
             if (v)
                 stb_vorbis_close(v);
             v = NULL;
-            silent = 0;
+            silent = heard = 0;
             if (active && !out) {
                 MMRESULT r = waveOutOpen(&out, WAVE_MAPPER, &format, (DWORD_PTR)g_music.wake, 0, CALLBACK_EVENT);
                 if (r != MMSYSERR_NOERROR) {
@@ -949,13 +1074,16 @@ static DWORD WINAPI MusicThread(void *arg)
             while (v && got < MUSIC_FRAMES) {
                 int n = stb_vorbis_get_samples_short_interleaved(v, 2, pcm[i] + 2 * got, (MUSIC_FRAMES - got) * 2);
                 if (n > 0) {
+                    heard = 1;
                     got += n;
                     continue;
                 }
                 stb_vorbis_close(v);
                 v = NULL;
-                if (track < end_track) {
-                    v = OpenTrack(++track, 0);
+                if (track < end_track || (repeat && heard)) {  /* "heard": not over empty files */
+                    heard = 0;
+                    track = track < end_track ? track + 1 : first;
+                    v = OpenTrack(track, 0);
                     silent = !v;
                     EnterCriticalSection(&g_music.lock);
                     if (g_music.seq == seen)
@@ -973,22 +1101,44 @@ static DWORD WINAPI MusicThread(void *arg)
                 queued++;
         }
         if (active && !silent && !v && !queued) {       /* the last sample has been played */
-            HWND notify = NULL;
             active = 0;
             EnterCriticalSection(&g_music.lock);
-            if (g_music.seq == seen) {
+            if (g_music.seq == seen)
                 g_music.playing = 0;
-                notify = g_music.notify;
-            }
             LeaveCriticalSection(&g_music.lock);
-            if (notify)
-                PostMessageA(notify, MM_MCINOTIFY, MCI_NOTIFY_SUCCESSFUL, CD_DEVICE);
         }
     }
+    if (out) {
+        waveOutReset(out);
+        for (i = 0; i < MUSIC_BUFFERS; i++)
+            waveOutUnprepareHeader(out, &header[i], sizeof header[i]);
+        waveOutClose(out);
+    }
+    if (v)
+        stb_vorbis_close(v);
     return 0;
 }
 
-static void MusicCommand(int playing, int track, unsigned int offset, int end_track, HWND notify)
+/* The game closed its CD (as it quits): the thread ends and frees the sound output. */
+static void MusicShutdown(void)
+{
+    if (!g_music.thread)
+        return;
+    EnterCriticalSection(&g_music.lock);
+    g_music.quit = 1;
+    LeaveCriticalSection(&g_music.lock);
+    SetEvent(g_music.wake);
+    if (WaitForSingleObject(g_music.thread, 1000) != WAIT_OBJECT_0) {
+        Log("Music: the thread did not end");
+        return;
+    }
+    CloseHandle(g_music.thread);
+    g_music.thread = NULL;
+    g_music.quit = 0;
+    Log("Music: thread ended, sound output closed");
+}
+
+static void MusicCommand(int playing, int track, unsigned int offset, int end_track, int repeat)
 {
     EnterCriticalSection(&g_music.lock);
     g_music.seq++;
@@ -997,7 +1147,7 @@ static void MusicCommand(int playing, int track, unsigned int offset, int end_tr
     g_music.track = g_music.current = track;
     g_music.offset = offset;
     g_music.end_track = end_track;
-    g_music.notify = notify;
+    g_music.repeat = repeat;
     LeaveCriticalSection(&g_music.lock);
     if (playing && !g_music.thread) {    /* not in DllMain: under Wine a new thread starts under the loader lock */
         g_music.thread = CreateThread(NULL, 0, MusicThread, NULL, 0, NULL);
@@ -1023,16 +1173,19 @@ static MCIERROR CdCommand(UINT msg, DWORD_PTR flags, DWORD_PTR param)
         return 0;                    /* the time format: TMSF, the only one the game asks for */
     case MCI_CLOSE:
     case MCI_STOP:
-        MusicCommand(0, 0, 0, 0, NULL);
+        MusicLog("MCI %s", msg == MCI_STOP ? "stop" : "close");
+        MusicCommand(0, 0, 0, 0, 0);
+        if (msg == MCI_CLOSE)
+            MusicShutdown();
         return 0;
     case MCI_PAUSE:
+        MusicLog("MCI pause, track %d", g_music.current);
         g_resume = 0;
         MusicPause(1);
         return 0;
     case MCI_PLAY: {
         const MCI_PLAY_PARMS *p = (const MCI_PLAY_PARMS *)param;
         int track, end = MUSIC_LAST, resume = g_resume;
-        HWND notify;
         g_resume = 0;
         if (!p || !(flags & MCI_FROM))
             return MCIERR_MISSING_PARAMETER;
@@ -1045,13 +1198,16 @@ static MCIERROR CdCommand(UINT msg, DWORD_PTR flags, DWORD_PTR param)
             return MCIERR_OUTOFRANGE;
         if (end < track)
             end = track;
-        notify = flags & MCI_NOTIFY ? (HWND)p->dwCallback : NULL;
+        MusicLog("MCI play %d to %d (flags %X, after resume %d, paused %d)", track, end, (unsigned int)flags, resume,
+                 g_music.paused);
+        if (!g_menu_track)
+            g_menu_track = track;    /* the first play after start-up is the menus' track */
         if (resume && g_music.paused && g_music.playing && g_music.track == track) {
             MusicPause(0);
             return 0;
         }
         MusicCommand(1, track, ((MCI_TMSF_MINUTE(p->dwFrom) * 60u + MCI_TMSF_SECOND(p->dwFrom)) * 75u +
-                     MCI_TMSF_FRAME(p->dwFrom)) * SECTOR_SAMPLES, end, notify);
+                     MCI_TMSF_FRAME(p->dwFrom)) * SECTOR_SAMPLES, end, (flags & MCI_NOTIFY) != 0);
         return 0;
     }
     case MCI_STATUS: {
@@ -1082,6 +1238,7 @@ static MCIERROR WINAPI MusicMci(MCIDEVICEID device, UINT msg, DWORD_PTR flags, D
         MCI_OPEN_PARMSA *p = (MCI_OPEN_PARMSA *)param;
         if (p->lpstrDeviceType && !_stricmp(p->lpstrDeviceType, "cdaudio")) {
             p->wDeviceID = CD_DEVICE;
+            MusicLog("MCI open");
             return 0;
         }
     }
@@ -1098,12 +1255,14 @@ static void __cdecl MusicVolume(int volume)
 {
     g_volume = volume & 0xFF;
     g_gain = (g_volume * 0x10000) / 255;
+    MusicLog("volume %d", g_volume);
     GameVolume(g_volume);
 }
 
 static void __cdecl MusicResume(void)
 {
     g_resume = 1;
+    MusicLog("resume");
     ((void (__cdecl *)(void))(g_base + RVA_MUSIC_RESUME))();
 }
 
@@ -1145,7 +1304,7 @@ static void MusicSwitch(int files)
         MCI_OPEN_PARMSA open = {0};
         MCI_SET_PARMS set = {0};
         MCIERROR error;
-        MusicCommand(0, 0, 0, 0, NULL);
+        MusicCommand(0, 0, 0, 0, 0);
         open.lpstrDeviceType = "cdaudio";
         error = g_mci(0, MCI_OPEN, MCI_OPEN_TYPE, (DWORD_PTR)&open);
         if (error) {
@@ -1174,7 +1333,15 @@ static void MusicFrame(void)
     WIN32_FILE_ATTRIBUTE_DATA data;
     DWORD now = GetTickCount();
     int files;
-    if (!g_mci || now - last < 1000)
+    if (!g_mci)
+        return;
+    if (g_music_files && g_music.playing && g_music.paused &&
+        *(volatile int *)(g_base + RVA_RACE_EXIT) != 0) {
+        /* Back to the menus: their track from its start, as at start-up (the game itself never plays it again). */
+        MusicLog("race left while paused: the menus' track %d from its start", g_menu_track ? g_menu_track : MUSIC_FIRST);
+        MusicCommand(1, g_menu_track ? g_menu_track : MUSIC_FIRST, 0, MUSIC_LAST, 1);
+    }
+    if (now - last < 1000)
         return;
     last = now;
     if (!GetFileAttributesExA(g_ini, GetFileExInfoStandard, &data) ||

@@ -130,8 +130,33 @@ frame comes from a 64x64 grid of 32-unit cells around the track.
 | Cells farther than (3 - far/32) cells: geometry mode 0x800000 set | 0x102E170C, far kept at 0x106E72A0 |
 | Cars, culled with the same grid mask | 0x10009FC0, 0x10033FD0 |
 
-Not distance limits: objects are hidden by flags of the track under the camera (object +0x48 against 0x10396EB4,
-gathered from +0x4A) and by race mode (object +0x4C against 0x1035F7E0). Both are left alone.
+Not a distance limit: race mode flags (object +0x4C against 0x1035F7E0), left alone.
+
+### What still left far scenery out (0.3.1)
+
+| What | VA |
+|---|---|
+| Culling frustum: the four far corners are pulled to 0.75 of the far plane (the far centre is not), so the sides are culled from 3/4 of the distance | pushes of 0.75f at 0x1002D4AF, D4CB, D4E7, D503 |
+| Hide bits of the track under the camera (object +0x4A; 0x1006EC30 finds it) | gathered at 0x1000E730-0x1000E79A into 0x10396EB4 |
+| Test: object +0x48 & 0x10396EB4 -> not drawn | 0x1000F777-0x1000F785 (object in esi, index in edi) |
+| Cell lists: 4097 u16 starts at [0x106EED44], u16 object numbers at [0x106EED40] | 0x100031D0, 0x10003280 |
+
+The hide lists are authored per track piece and reach far: on desert and mountain a piece hides a median of 49 to 70
+objects, half of them more than 450 units away. The game never showed those holes (its far plane is 400).
+
+With `DrawDistance` above 1 the mod pushes 1.0 for the corners (the mask then matches the projection's far plane) and
+replaces the hide test: an object is hidden only if it also has a visible cell within 400 units (13 x 13 cells
+squared = 156), that is, only if the game would have considered drawing it. Within 400 units (tunnels, interiors)
+nothing changes; beyond, everything is drawn and the depth buffer sorts it out. At 1 nothing is patched.
+
+### Holes that are the track's own
+
+The terrain is a ribbon along the road. Offline render of `tracks/*.trk` (header 0x230 bytes, big-endian; object count
+at 0x64, objects of 0x54 bytes at the address in 0x60, file offset = address - 0x80025C00; display lists are F3DEX) from
+the race track's start straight, with every object drawn, no culling and no hide test: the sky still shows between
+the near ground (up to about 300 units) and a hill with a road 500 to 600 units away, left of the arch. There is no
+geometry there. At 400 units the hill itself is not drawn, so the game never showed the hole. No setting can draw it;
+it would take geometry of the mod's own (e.g. skirts from the ribbon's outer edges down to the ground).
 
 The sky (0x10015630) is drawn first, without depth. No other background or horizon layer was found.
 
@@ -200,7 +225,7 @@ before the main loop (so EAR is never loaded and every music call is in `BRGlide
 `BRGlide.dll`'s `mciSendCommandA` at its own CD drive: stb_vorbis + waveOut on a music thread.
 
 - The last track is played to its end (the game asks up to its start, which leaves it out, and nothing at all when
-  track 13 is the one picked).
+  track 13 is the one picked). The range then repeats inside the mod.
 - The volume function is hooked: the files' level is value / 255, so the game's maximum is the files' full level.
 - The resume function is hooked, so that after a pause the track goes on from the same place.
 - `MusicFiles` switches live (INI polled once a second from the buffer swap): the drive being left is stopped, the game
@@ -208,4 +233,22 @@ before the main loop (so EAR is never loaded and every music call is in `BRGlide
   MCI, the game's own `PlayMusic=1` (volume only on/off), not EAR.
 - Without all twelve files nothing is patched.
 
-Not tested in the game yet.
+### Silence after leaving a race (0.3.2, 0.3.3)
+
+The music played in the game, but not after leaving a race from the pause menu. From the code of the race loop
+(0x10019A70) and the mod's log:
+
+| What | VA |
+|---|---|
+| Pause state: 0 running, 1 pause menu (entering it calls the music pause), 2 "quit?" question | 0x105CCB5C |
+| Race exit reason, 0 while racing, cleared by the next race's setup: 1 restart or leave, 2 quit confirmed | 0x105CCB98 |
+| Music resume: when the state goes back to 0 (0x1001C4C9), and from the pause item that sets exit 1 (0x1001BEB6) | |
+
+- Confirming a quit (exit 2) never calls the resume.
+- Leaving a Championship race (exit 1) calls it with the state still 1: the game then ignores its own
+  MM_MCINOTIFY, so no play follows.
+
+So the CD stayed paused, and nothing in the menus plays a track. The mod resumes its drive whenever it is paused and
+the exit reason is not 0, and repeats a finished range itself instead of notifying. It logs the game's CD commands
+(only changes, at most 300 lines). MCI stop and close come only from the game's exit function (0x100325B0 ->
+0x10003030), where the music thread ends. The disc path (`MusicFiles = off`) is left as the game has it. The resume on leaving is not tested in the game yet.
